@@ -859,20 +859,6 @@ impl App {
             });
         });
         ui.separator();
-        let mut a = self.autostart;
-        if ui.checkbox(&mut a, t!("Mit Windows starten", "Start with Windows")).changed() {
-            match desktop::set_autostart(a) {
-                Ok(()) => self.autostart = a,
-                Err(e) => self.status = (e, Some(false)),
-            }
-        }
-        ui.checkbox(&mut self.settings.auto_profile, t!("Profil automatisch nach Setup wählen", "Choose profile by monitor setup"));
-        if ui.checkbox(&mut self.settings.auto_apply, t!("Änderungen sofort anwenden", "Apply changes immediately")).changed() && self.settings.auto_apply {
-            self.pending = Some(Instant::now());
-        }
-        ui.add_enabled(self.settings.auto_apply, egui::Checkbox::new(&mut self.settings.protect, t!("Wallpaper schützen", "Protect wallpaper"))).on_hover_text(t!("Ändert ein anderes Programm das Wallpaper, setzt WandWerk deins innerhalb von etwa 10 Sekunden wieder", "If another program changes the wallpaper, WandWerk restores yours within about 10 seconds"));
-        self.taskbar_check(ui);
-        ui.separator();
         for (p, l) in [(Page::General, t!("Einstellungen …", "Settings …")), (Page::PowerToys, "PowerToys …"), (Page::Updates, "Updates …"), (Page::CommandLine, t!("Befehlszeile …", "Command line …")), (Page::Diagnosis, t!("Diagnose …", "Diagnostics …"))] {
             let l = if p == Page::Updates && self.update.is_some() { RichText::new(format!("{l}  •")).color(accent(ui)) } else { RichText::new(l) };
             if ui.button(l).clicked() {
