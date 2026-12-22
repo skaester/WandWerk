@@ -20,3 +20,7 @@ Aussehen wie StartFolge/myMagic (Bausteine in `src/style.rs`, Richtlinie: `DESIG
 ## Auslieferung
 
 Wie StartFolge: immer als **ZIP** (Firewall des Nutzers), nie als nackte EXE; `*.exe` und `*.zip` nie auf `main` committen.
+
+Neue Version: `version` in `Cargo.toml` erhöhen, nach `main` pushen, dann Tag `v<Version>` pushen –
+`.github/workflows/release.yml` veröffentlicht Setup, ZIP und `latest.json` als GitHub-Release. Daraus aktualisieren sich
+installierte Kopien, aber nur, wenn das Repository öffentlich ist (Abruf ohne Anmeldung).
