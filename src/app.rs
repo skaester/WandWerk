@@ -54,6 +54,7 @@ enum Page {
     PowerToys,
     Updates,
     CommandLine,
+    Diagnosis,
 }
 
 enum Ask {
@@ -98,6 +99,9 @@ pub struct App {
     page: Option<Page>,
     ask: Option<Ask>,
     autostart: bool,
+    /// Richtlinien der IT, die das Wallpaper betreffen
+    policy: Vec<(String, String)>,
+    diagnosis: String,
     /// Taskleisten-Einstellung von Windows und wann sie zuletzt gelesen wurde
     taskbar: (desktop::Taskbar, Instant),
     taskbar_set: Option<Instant>,
@@ -170,6 +174,8 @@ impl App {
             autostart: desktop::autostart(),
             taskbar: (desktop::taskbar(), Instant::now()),
             taskbar_set: None,
+            policy: desktop::wallpaper_policy(),
+            diagnosis: String::new(),
             update: None,
             update_busy: false,
             update_msg: String::new(),
@@ -391,7 +397,7 @@ impl App {
         if apply && force && !fits {
             self.say(t!("Das Profil gehört zu einem anderen Monitor-Setup", "This profile belongs to a different monitor setup"));
         }
-        let _ = self.work.send(Work::Job(Job { profile: self.profile.clone(), monitors: self.monitors.clone(), skipped: self.settings.skipped, apply: apply && fits, force, protect: self.settings.protect }));
+        let _ = self.work.send(Work::Job(Job { profile: self.profile.clone(), monitors: self.monitors.clone(), skipped: self.settings.skipped, apply: apply && fits, force, protect: self.settings.protect && self.policy.is_empty() }));
     }
 
     fn command(&mut self, c: Cmd) {
@@ -479,6 +485,7 @@ impl App {
                     };
                 }
                 Event::Restored(n) => self.status = (tf!("Ein anderes Programm hatte das Wallpaper geändert – auf {n} Monitor(en) wiederhergestellt", "Another program had changed the wallpaper – restored on {n} monitor(s)"), Some(true)),
+                Event::Diagnosis(t) => self.diagnosis = t,
                 Event::Failed(e) => self.status = (e, Some(false)),
                 Event::Thumb { key, result } => {
                     let t = match result {
@@ -823,11 +830,14 @@ impl App {
         ui.add_enabled(self.settings.auto_apply, egui::Checkbox::new(&mut self.settings.protect, t!("Wallpaper schützen", "Protect wallpaper"))).on_hover_text(t!("Ändert ein anderes Programm das Wallpaper, setzt WandWerk deins innerhalb von etwa 10 Sekunden wieder", "If another program changes the wallpaper, WandWerk restores yours within about 10 seconds"));
         self.taskbar_check(ui);
         ui.separator();
-        for (p, l) in [(Page::General, t!("Einstellungen …", "Settings …")), (Page::PowerToys, "PowerToys …"), (Page::Updates, "Updates …"), (Page::CommandLine, t!("Befehlszeile …", "Command line …"))] {
+        for (p, l) in [(Page::General, t!("Einstellungen …", "Settings …")), (Page::PowerToys, "PowerToys …"), (Page::Updates, "Updates …"), (Page::CommandLine, t!("Befehlszeile …", "Command line …")), (Page::Diagnosis, t!("Diagnose …", "Diagnostics …"))] {
             let l = if p == Page::Updates && self.update.is_some() { RichText::new(format!("{l}  •")).color(accent(ui)) } else { RichText::new(l) };
             if ui.button(l).clicked() {
                 self.page = Some(p);
                 self.pt = powertoys::status();
+                if p == Page::Diagnosis {
+                    self.diagnose();
+                }
                 ui.close();
             }
         }
@@ -1022,6 +1032,9 @@ impl App {
         });
         if score == 0 && !self.monitors.is_empty() {
             self.foreign_setup(ui);
+        }
+        if !self.policy.is_empty() {
+            self.policy_banner(ui);
         }
         let all = ui.available_rect_before_wrap();
         self.span_rect = Rect::from_min_max(pos2(all.left(), all.bottom() - 46.0), all.max);
@@ -1828,8 +1841,10 @@ impl App {
         egui::Window::new(t!("Einstellungen", "Settings")).open(&mut open).collapsible(false).resizable(false).default_width(620.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.set_width(600.0);
             ui.horizontal(|ui| {
-                for (p, l) in [(Page::General, t!("Allgemein", "General")), (Page::PowerToys, "PowerToys"), (Page::Updates, "Updates"), (Page::CommandLine, t!("Befehlszeile", "Command line"))] {
-                    ui.selectable_value(&mut page, p, l);
+                for (p, l) in [(Page::General, t!("Allgemein", "General")), (Page::PowerToys, "PowerToys"), (Page::Updates, "Updates"), (Page::CommandLine, t!("Befehlszeile", "Command line")), (Page::Diagnosis, t!("Diagnose", "Diagnostics"))] {
+                    if ui.selectable_value(&mut page, p, l).clicked() && p == Page::Diagnosis {
+                        self.diagnose();
+                    }
                 }
             });
             ui.separator();
@@ -1839,6 +1854,7 @@ impl App {
                     Page::General => self.page_general(ui),
                     Page::PowerToys => self.page_powertoys(ui),
                     Page::Updates => self.page_updates(ui),
+                    Page::Diagnosis => self.page_diagnosis(ui),
                     Page::CommandLine => {
                         let mut t = crate::ipc::help();
                         ui.add(egui::TextEdit::multiline(&mut t).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
@@ -1920,6 +1936,46 @@ impl App {
                 }
             }
             hint(ui, t!("Das ist die Einstellung von Windows; sie gilt für alle Profile und auch ohne WandWerk.", "This is the Windows setting; it applies to all profiles and also without WandWerk."));
+        });
+    }
+
+    /// Bericht im Hintergrund erstellen (braucht COM)
+    fn diagnose(&mut self) {
+        self.policy = desktop::wallpaper_policy();
+        self.diagnosis.clear();
+        let out = self.out.clone();
+        std::thread::spawn(move || {
+            desktop::init_thread();
+            out.send(Event::Diagnosis(desktop::diagnose()));
+        });
+    }
+
+    fn page_diagnosis(&mut self, ui: &mut Ui) {
+        hint(ui, t!("Zeigt, was Windows zum Wallpaper meldet. Es wird nichts geändert oder verschickt. Der Text enthält Dateipfade und damit meist deinen Benutzernamen.", "Shows what Windows reports about the wallpaper. Nothing is changed or sent. The text contains file paths and thus usually your user name."));
+        let mut t = if self.diagnosis.is_empty() { t!("Wird erstellt …", "Working …").to_string() } else { format!("WandWerk {}\n{}: {}\n{}", env!("CARGO_PKG_VERSION"), t!("Letzte Meldung", "Last message"), self.status.0, self.diagnosis) };
+        ui.horizontal(|ui| {
+            if ui.button(t!("Kopieren", "Copy")).clicked() {
+                ui.ctx().copy_text(t.clone());
+                self.say(t!("Diagnose kopiert", "Diagnostics copied"));
+            }
+            if ui.button(t!("Neu prüfen", "Check again")).clicked() {
+                self.diagnose();
+            }
+        });
+        ui.add(egui::TextEdit::multiline(&mut t).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
+    }
+
+    /// Hinweis über den Monitoren, wenn die IT das Wallpaper regelt
+    fn policy_banner(&mut self, ui: &mut Ui) {
+        let names: Vec<&str> = self.policy.iter().map(|p| p.0.as_str()).collect();
+        let text = tf!("Auf diesem PC regelt eine Richtlinie deiner IT das Wallpaper ({}). WandWerk kann es dann nicht oder nicht dauerhaft ändern, auch nicht mit Administratorrechten. Eine Ausnahme kann nur deine IT einrichten.", "On this PC a policy of your IT controls the wallpaper ({}). WandWerk may then be unable to change it, even with administrator rights. Only your IT can make an exception.", names.join(", "));
+        egui::Frame::new().fill(surface(ui)).stroke(Stroke::new(1.0, err_color(ui.visuals().dark_mode))).corner_radius(8.0).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(text);
+            if ui.button(t!("Diagnose …", "Diagnostics …")).clicked() {
+                self.page = Some(Page::Diagnosis);
+                self.diagnose();
+            }
         });
     }
 

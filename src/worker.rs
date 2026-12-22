@@ -25,6 +25,7 @@ pub enum Event {
     /// So viele von anderen Programmen geänderte Bilder wurden zurückgesetzt
     Restored(usize),
     Failed(String),
+    Diagnosis(String),
     Thumb { key: ThumbKey, result: Result<Thumb, String> },
     Update(Result<Option<crate::update::Manifest>, String>),
     UpdateReady(crate::update::Manifest, PathBuf),
@@ -190,6 +191,8 @@ struct Engine {
     complained: String,
     /// Monitor-ID → Schutz vor fremden Änderungen
     guards: HashMap<String, Guard>,
+    /// Monitor-ID → Datei, die Windows nicht angenommen hat, und der Grund (erst mit „Anwenden“ erneut versuchen)
+    refused: HashMap<String, (PathBuf, String)>,
 }
 
 impl Engine {
@@ -254,6 +257,9 @@ impl Engine {
         // Alles, was das Ergebnis beeinflusst
         format!("1 {} {}x{} {:?} {items:?}", m.id, m.w, m.h, j.profile.background).hash(&mut h);
         let file = self.store.render.join(format!("{:016x}.png", h.finish()));
+        if !j.force && let Some((_, why)) = self.refused.get(&m.id).filter(|r| r.0 == file) {
+            return Err(why.clone());
+        }
         let current = desktop::get_wallpaper(&m.id);
         let ours = current.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&file.to_string_lossy()));
         let restore = !j.force && self.last.get(&m.id) == Some(&file);
@@ -294,11 +300,24 @@ impl Engine {
         }
         // Steht hier schon ein Bild von WandWerk, ist ein fremdes nicht das von „vor WandWerk“
         let first = !self.last.contains_key(&m.id);
+        let before = current.clone();
         if let Some(c) = current.filter(|c| first && !c.is_empty() && !render_dir_file(c, &self.store.render)) {
             self.originals.insert(m.id.clone(), c);
             let _ = std::fs::write(self.originals_file(), toml::to_string(&self.originals).unwrap_or_default());
         }
-        desktop::set_wallpaper(&m.id, &file)?;
+        let refused = match desktop::set_wallpaper(&m.id, &file) {
+            Err(e) => Some(e),
+            // Windows kann Erfolg melden und trotzdem nichts ändern: nachsehen
+            Ok(()) => unchanged(&m.id, before.as_deref(), &file).then(|| t!("Windows hat das Bild nicht übernommen", "Windows did not accept the picture").to_string()),
+        };
+        if let Some(e) = refused {
+            let hint = if desktop::wallpaper_policy().is_empty() { t!("siehe Menü → Diagnose", "see menu → Diagnostics") } else { t!("eine Richtlinie gibt das Wallpaper vor", "a policy prescribes the wallpaper") };
+            let e = format!("{e} – {hint}");
+            self.last.remove(&m.id);
+            self.refused.insert(m.id.clone(), (file, e.clone()));
+            return Err(e);
+        }
+        self.refused.remove(&m.id);
         self.last.insert(m.id.clone(), file);
         Ok(if restore { Done::Restored } else { Done::Set })
     }
@@ -336,6 +355,20 @@ impl Engine {
     }
 }
 
+/// Zeigt Windows kurz nach dem Setzen immer noch genau das alte Bild?
+fn unchanged(id: &str, before: Option<&str>, file: &Path) -> bool {
+    let name = file.to_string_lossy();
+    // War dasselbe Bild schon vorher eingestellt, lässt sich nichts erkennen
+    let Some(before) = before.filter(|b| !b.eq_ignore_ascii_case(&name)) else { return false };
+    for _ in 0..10 {
+        if desktop::get_wallpaper(id).is_none_or(|c| c != before) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    true
+}
+
 fn write_png(p: &Path, img: &RgbaImage) -> Result<(), String> {
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
     let rgb: Vec<u8> = img.pixels().flat_map(|p| [p.0[0], p.0[1], p.0[2]]).collect();
@@ -350,7 +383,7 @@ pub fn engine(out: Out, store: Store) -> Sender<Work> {
     let (tx, rx) = channel::<Work>();
     std::thread::spawn(move || {
         desktop::init_thread();
-        let mut e = Engine { out, store, last: HashMap::new(), originals: HashMap::new(), complained: String::new(), guards: HashMap::new() };
+        let mut e = Engine { out, store, last: HashMap::new(), originals: HashMap::new(), complained: String::new(), guards: HashMap::new(), refused: HashMap::new() };
         e.originals = std::fs::read_to_string(e.originals_file()).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default();
         while let Ok(first) = rx.recv() {
             let (mut next, mut force, mut restore) = (first, false, false);

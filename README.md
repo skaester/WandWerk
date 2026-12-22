@@ -76,6 +76,12 @@ Dafür muss WandWerk laufen – am besten „Mit Windows starten“.
 Einstellung wie in Windows, gilt also für alle Profile. Übernimmt Windows sie nicht innerhalb weniger Sekunden, bietet WandWerk unter
 dem Schalter an, den Explorer neu zu starten.
 
+## Wenn das Wallpaper sich nicht ändert
+
+Gibt eine Firmen-Richtlinie das Wallpaper vor (Gruppenrichtlinie oder Intune), kann WandWerk es nicht ändern, auch nicht mit
+Administratorrechten; das kann nur die IT freigeben. WandWerk zeigt dann einen Hinweis über den Monitoren. In allen
+anderen Fällen hilft ☰ → Diagnose: ein kopierbarer Bericht mit den Antworten und Fehlercodes von Windows.
+
 ## PowerToys
 
 | Modul | Zusammenspiel |

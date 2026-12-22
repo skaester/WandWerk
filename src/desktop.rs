@@ -242,14 +242,76 @@ mod win {
     /// Bild für genau einen Monitor setzen
     pub fn set_wallpaper(id: &str, file: &Path) -> Result<(), String> {
         unsafe {
-            let d = wallpaper().map_err(|e| e.message())?;
-            d.SetWallpaper(&HSTRING::from(id), &HSTRING::from(file.as_os_str())).map_err(|e| e.message())?;
+            let d = wallpaper().map_err(|e| explain(&e))?;
+            d.SetWallpaper(&HSTRING::from(id), &HSTRING::from(file.as_os_str())).map_err(|e| explain(&e))?;
             // Die Bilder sind pixelgenau; nur setzen, wenn nötig, sonst zeichnet Windows doppelt
             if d.GetPosition().is_ok_and(|p| p != DWPOS_FILL) {
-                d.SetPosition(DWPOS_FILL).map_err(|e| e.message())?;
+                d.SetPosition(DWPOS_FILL).map_err(|e| explain(&e))?;
             }
         }
         Ok(())
+    }
+
+    fn explain(e: &windows::core::Error) -> String {
+        format!("{} (0x{:08X})", e.message(), e.code().0 as u32)
+    }
+
+    /// Richtlinien, die das Wallpaper vorgeben oder sperren – nur gelesen: (Kurzname, Registry-Fundstelle)
+    pub fn wallpaper_policy() -> Vec<(String, String)> {
+        const BASE: &str = r"Software\Microsoft\Windows\CurrentVersion";
+        let mut v = vec![];
+        for (hive, name) in [(HKEY_CURRENT_USER, "HKCU"), (HKEY_LOCAL_MACHINE, "HKLM")] {
+            let root = RegKey::predef(hive);
+            let key = |sub: &str| root.open_subkey(format!(r"{BASE}\{sub}")).ok();
+            if let Some(w) = key(r"Policies\System").and_then(|k| k.get_value::<String, _>("Wallpaper").ok()).filter(|w| !w.trim().is_empty()) {
+                v.push((t!("Desktophintergrund vorgegeben", "Desktop wallpaper is prescribed").into(), format!(r"{name}\{BASE}\Policies\System: Wallpaper = {w}")));
+            }
+            if key(r"Policies\ActiveDesktop").and_then(|k| k.get_value::<u32, _>("NoChangingWallPaper").ok()).is_some_and(|x| x != 0) {
+                v.push((t!("Ändern des Desktophintergrunds verhindert", "Changing the desktop wallpaper is prevented").into(), format!(r"{name}\{BASE}\Policies\ActiveDesktop: NoChangingWallPaper = 1")));
+            }
+            if let Some(w) = key("PersonalizationCSP").and_then(|k| k.get_value::<String, _>("DesktopImagePath").or_else(|_| k.get_value("DesktopImageUrl")).ok()).filter(|w| !w.trim().is_empty()) {
+                v.push((t!("Desktophintergrund durch Geräteverwaltung (Intune) vorgegeben", "Desktop wallpaper is prescribed by device management (Intune)").into(), format!(r"{name}\{BASE}\PersonalizationCSP: DesktopImage = {w}")));
+            }
+        }
+        v
+    }
+
+    /// Alles, was fürs Setzen des Wallpapers wichtig ist, als Text (ändert nichts)
+    pub fn diagnose() -> String {
+        let mut o = vec![];
+        let win = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+        let get = |n: &str| win.as_ref().ok().and_then(|k| k.get_value::<String, _>(n).ok()).unwrap_or_default();
+        o.push(format!("Windows: {} {} (Build {})", get("EditionID"), get("DisplayVersion"), get("CurrentBuildNumber")));
+        o.push(format!("Administratorrechte: {}", unsafe { IsUserAnAdmin().as_bool() }));
+        let p = wallpaper_policy();
+        o.push(if p.is_empty() { "Richtlinien: keine gefunden".into() } else { format!("Richtlinien:\n{}", p.iter().map(|x| format!("  {} – {}", x.0, x.1)).collect::<Vec<_>>().join("\n")) });
+        let d = RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Control Panel\Desktop").and_then(|k| k.get_value::<String, _>("WallPaper"));
+        o.push(format!("Control Panel\\Desktop WallPaper: {}", d.unwrap_or_else(|e| e.to_string())));
+        unsafe {
+            match wallpaper() {
+                Err(e) => o.push(format!("IDesktopWallpaper: {}", explain(&e))),
+                Ok(d) => {
+                    o.push(format!("Status: {}", d.GetStatus().map_or_else(|e| explain(&e), |s| format!("{}", s.0))));
+                    o.push(format!("Position: {}", d.GetPosition().map_or_else(|e| explain(&e), |s| format!("{}", s.0))));
+                    let n = d.GetMonitorDevicePathCount();
+                    o.push(format!("Monitore: {}", n.as_ref().map_or_else(explain, |n| n.to_string())));
+                    for i in 0..n.unwrap_or(0) {
+                        let id = match d.GetMonitorDevicePathAt(i) {
+                            Ok(p) => take(p),
+                            Err(e) => {
+                                o.push(format!("  {i}: {}", explain(&e)));
+                                continue;
+                            }
+                        };
+                        let h = HSTRING::from(&id);
+                        let r = d.GetMonitorRECT(&h).map_or_else(|e| explain(&e), |r| format!("{},{} {}x{}", r.left, r.top, r.right - r.left, r.bottom - r.top));
+                        let w = d.GetWallpaper(&h).map_or_else(|e| explain(&e), take);
+                        o.push(format!("  {i}: {id}\n     {r}\n     {w}"));
+                    }
+                }
+            }
+        }
+        o.join("\n")
     }
 
     /// Windows-Design dunkel? (Umschalter u. a.: PowerToys Light Switch)
@@ -537,7 +599,17 @@ mod sim {
         std::fs::read_to_string(home().join(format!("desktop-{id}.txt"))).ok()
     }
     pub fn set_wallpaper(id: &str, file: &Path) -> Result<(), String> {
+        // Datei `richtlinie`: Windows meldet Erfolg, ändert aber nichts
+        if home().join("richtlinie").exists() {
+            return Ok(());
+        }
         std::fs::write(home().join(format!("desktop-{id}.txt")), file.display().to_string()).map_err(|e| e.to_string())
+    }
+    pub fn wallpaper_policy() -> Vec<(String, String)> {
+        std::fs::read_to_string(home().join("richtlinie")).map(|t| vec![(t!("Desktophintergrund vorgegeben", "Desktop wallpaper is prescribed").into(), t.trim().to_string())]).unwrap_or_default()
+    }
+    pub fn diagnose() -> String {
+        format!("Simulation\nRichtlinien: {:?}", wallpaper_policy())
     }
     pub fn dark() -> bool {
         home().join("dunkel").exists()
