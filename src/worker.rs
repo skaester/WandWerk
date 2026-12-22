@@ -119,6 +119,8 @@ pub struct Job {
     pub zones: HashMap<String, Vec<[f32; 4]>>,
     /// FancyZones-Trenner als Linien einblenden
     pub zone_lines: bool,
+    /// Breite der Trennlinien in Pixeln (0 = automatisch)
+    pub zone_width: u32,
     /// Farbe der Trennlinien
     pub zone_color: [u8; 3],
 }
@@ -281,7 +283,7 @@ impl Engine {
                 let mut canvas = RgbaImage::from_pixel(m.w as u32, m.h as u32, Rgba([r, g, b, 255]));
                 paint_layers(&mut canvas, m, &items, &mut cache, j.profile.background)?;
                 if j.zone_lines && let Some(zs) = j.zones.get(&m.key) {
-                    render::zone_lines(&mut canvas, zs, j.zone_color);
+                    render::zone_lines(&mut canvas, zs, j.zone_color, j.zone_width);
                 }
                 let safe: String = m.name.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
                 let name = safe.trim_matches('_');
@@ -455,14 +457,14 @@ impl Engine {
             return Err(e.clone());
         }
         let mut hh = DefaultHasher::new();
-        format!("1 {} {}x{} {:?} {items:?} {} {:?} {:?}", m.id, m.w, m.h, j.profile.background, j.zone_lines, j.zone_color, j.zones.get(&m.key)).hash(&mut hh);
+        format!("1 {} {}x{} {:?} {items:?} {} {:?} {} {:?}", m.id, m.w, m.h, j.profile.background, j.zone_lines, j.zone_color, j.zone_width, j.zones.get(&m.key)).hash(&mut hh);
         let file = self.store.render.join(format!("{:016x}.png", hh.finish()));
         if j.force || !file.exists() {
             let [r, g, b] = j.profile.background;
             let mut canvas = RgbaImage::from_pixel(m.w as u32, m.h as u32, Rgba([r, g, b, 255]));
             paint_layers(&mut canvas, m, &items, cache, j.profile.background)?;
             if j.zone_lines && let Some(zs) = j.zones.get(&m.key) {
-                render::zone_lines(&mut canvas, zs, j.zone_color);
+                render::zone_lines(&mut canvas, zs, j.zone_color, j.zone_width);
             }
             let tmp = file.with_extension("tmp");
             write_png(&tmp, &canvas)?;
@@ -474,7 +476,7 @@ impl Engine {
     fn monitor(&mut self, j: &Job, m: &Monitor, items: &[(&Layer, R, &Result<Found, String>)], cache: &mut Decoded) -> Result<Done, String> {
         let mut h = DefaultHasher::new();
         // Alles, was das Ergebnis beeinflusst
-        format!("1 {} {}x{} {:?} {items:?} {} {:?} {:?}", m.id, m.w, m.h, j.profile.background, j.zone_lines, j.zone_color, j.zones.get(&m.key)).hash(&mut h);
+        format!("1 {} {}x{} {:?} {items:?} {} {:?} {} {:?}", m.id, m.w, m.h, j.profile.background, j.zone_lines, j.zone_color, j.zone_width, j.zones.get(&m.key)).hash(&mut h);
         let file = self.store.render.join(format!("{:016x}.png", h.finish()));
         if !j.force && let Some((_, why)) = self.refused.get(&m.id).filter(|r| r.0 == file && file.exists()) {
             return Err(why.clone());
@@ -508,7 +510,7 @@ impl Engine {
             let mut canvas = RgbaImage::from_pixel(m.w as u32, m.h as u32, Rgba([r, g, b, 255]));
             paint_layers(&mut canvas, m, items, cache, j.profile.background)?;
             if j.zone_lines && let Some(zs) = j.zones.get(&m.key) {
-                render::zone_lines(&mut canvas, zs, j.zone_color);
+                render::zone_lines(&mut canvas, zs, j.zone_color, j.zone_width);
             }
             let tmp = file.with_extension("tmp");
             write_png(&tmp, &canvas)?;

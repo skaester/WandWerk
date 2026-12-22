@@ -10,6 +10,8 @@ pub enum Icon {
     Plus,
     Next,
     Prev,
+    Check,
+    Close,
     Reset,
     Turn,
     Mirror,
@@ -154,6 +156,15 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             // geöffneter Ordner
             line(&[(1.5, 13.0), (1.5, 3.5), (6.0, 3.5), (7.5, 5.0), (12.5, 5.0), (12.5, 7.0)]);
             line(&[(1.5, 13.0), (4.0, 7.0), (15.0, 7.0), (12.5, 13.0), (1.5, 13.0)]);
+        }
+        Icon::Check => {
+            // Häkchen
+            line(&[(2.5, 8.5), (6.5, 12.5), (13.5, 3.5)]);
+        }
+        Icon::Close => {
+            // Kreuz
+            line(&[(3.5, 3.5), (12.5, 12.5)]);
+            line(&[(12.5, 3.5), (3.5, 12.5)]);
         }
         Icon::Download => {
             // Pfeil nach unten in eine Ablage

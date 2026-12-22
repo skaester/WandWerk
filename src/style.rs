@@ -330,3 +330,42 @@ pub fn combo<T: PartialEq + Copy>(ui: &mut Ui, label: &str, v: &mut T, all: &[T]
 pub fn hint(ui: &mut Ui, t: &str) {
     ui.add(egui::Label::new(small(t).weak()).wrap());
 }
+
+/// Farbwähler als Farbfeld; beim Klick öffnet sich eine Auswahl mit „Übernehmen“ (✓) und „Verwerfen“ (✗).
+/// Die Farbe wird live geändert; „Verwerfen“ stellt den Stand beim Öffnen wieder her.
+/// Wird an mehreren Stellen genutzt (Rahmen, Tönung, Farbfläche, Hintergrund, Zonen-Linien).
+pub fn color_button(ui: &mut Ui, id_src: impl std::hash::Hash, col: &mut [u8; 3]) {
+    let v = ui.visuals().clone();
+    let (r, resp) = ui.allocate_exact_size(vec2(34.0, 22.0), Sense::click());
+    let c = Color32::from_rgb(col[0], col[1], col[2]);
+    ui.painter().rect(r, CornerRadius::same(5), c, Stroke::new(1.0, v.widgets.inactive.fg_stroke.color), StrokeKind::Inside);
+    let _ = &id_src;
+    let bak_id = resp.id.with("farbe-sicherung");
+    if resp.clicked() {
+        ui.data_mut(|d| d.insert_temp(bak_id, *col));
+    }
+    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        ui.spacing_mut().interact_size.y = 16.0;
+        // Breite der beiden Schalter (Label + Symbol + Abstand); das Farbfeld bekommt genau diese Breite
+        let btn = |s: &str| ui.painter().layout_no_wrap(s.to_string(), FontId::new(14.0, semi()), Color32::WHITE).size().x + 46.0;
+        let width = btn(crate::t!("Übernehmen", "Apply")) + btn(crate::t!("Verwerfen", "Discard")) + ui.spacing().item_spacing.x;
+        ui.set_min_width(width);
+        ui.spacing_mut().slider_width = width;
+        let mut c32 = Color32::from_rgb(col[0], col[1], col[2]);
+        egui::color_picker::color_picker_color32(ui, &mut c32, egui::color_picker::Alpha::Opaque);
+        *col = [c32.r(), c32.g(), c32.b()];
+        ui.add_space(4.0);
+        ui.separator();
+        ui.horizontal(|ui| {
+            if text_icon_button(ui, Icon::Check, crate::t!("Übernehmen", "Apply"), true).clicked() {
+                ui.close();
+            }
+            if text_icon_button(ui, Icon::Close, crate::t!("Verwerfen", "Discard"), false).clicked() {
+                if let Some(b) = ui.data(|d| d.get_temp::<[u8; 3]>(bak_id)) {
+                    *col = b;
+                }
+                ui.close();
+            }
+        });
+    });
+}

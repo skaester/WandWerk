@@ -114,6 +114,8 @@ pub struct Settings {
     pub zone_lines: bool,
     /// Farbe der FancyZones-Trennlinien
     pub zone_color: [u8; 3],
+    /// Breite der FancyZones-Trennlinien in Pixeln (0 = automatisch nach Monitorgröße)
+    pub zone_width: u32,
 }
 
 impl Default for Settings {
@@ -143,6 +145,7 @@ impl Default for Settings {
             schedule: vec![],
             zone_lines: false,
             zone_color: [255, 255, 255],
+            zone_width: 0,
         }
     }
 }

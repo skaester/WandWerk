@@ -159,6 +159,8 @@ pub struct App {
     export_dir: Option<PathBuf>,
     /// Zuletzt geprüfte Minute für den Tagesplan (Stunde, Minute)
     sched_min: Option<(u8, u8)>,
+    /// Stand der Einstellungen beim Öffnen des Fensters – für „Verwerfen“
+    settings_backup: Option<Settings>,
     moving: Option<Moving>,
     /// Maßstab und Bildschirmposition des Punkts (0, 0) der Anordnung
     view: (f32, Pos2),
@@ -250,6 +252,7 @@ impl App {
             intro: !settings.seen_intro,
             export_dir: None,
             sched_min: None,
+            settings_backup: None,
             moving: None,
             view: (1.0, Pos2::ZERO),
             identify: None,
@@ -485,7 +488,7 @@ impl App {
             // Der „Anwenden“-Schalter wird grau: Für diesen Stand wurde ein Anwenden ausgelöst.
             self.applied = Some(self.profile.clone());
         }
-        let _ = self.work.send(Work::Job(Job { profile: self.profile.clone(), monitors: self.monitors.clone(), skipped: self.settings.skipped, apply: apply && fits, force, protect: self.settings.protect && self.policy.is_empty(), override_lock: self.settings.override_lock, zones: self.zones.clone(), zone_lines: self.settings.zone_lines, zone_color: self.settings.zone_color }));
+        let _ = self.work.send(Work::Job(Job { profile: self.profile.clone(), monitors: self.monitors.clone(), skipped: self.settings.skipped, apply: apply && fits, force, protect: self.settings.protect && self.policy.is_empty(), override_lock: self.settings.override_lock, zones: self.zones.clone(), zone_lines: self.settings.zone_lines, zone_color: self.settings.zone_color, zone_width: self.settings.zone_width }));
     }
 
     fn command(&mut self, c: Cmd) {
@@ -934,6 +937,18 @@ impl App {
                     self.settings.theme = self.settings.theme.next();
                     apply_theme(ui.ctx(), self.settings.theme);
                 }
+                // Bei abgeschalteter Automatik ein sichtbarer Knopf zum Anwenden
+                if !self.settings.auto_apply {
+                    vsep(ui);
+                    if text_icon_button(ui, Icon::Check, t!("Aktualisieren", "Update"), true)
+                        .on_hover_text(t!("Einstellungen jetzt anwenden – Hintergrundbilder setzen (F5)", "Apply the settings now – set the wallpapers (F5)"))
+                        .clicked()
+                    {
+                        self.save();
+                        self.send_job(true, true);
+                        self.say(t!("Hintergrundbilder gesetzt", "Wallpapers set"));
+                    }
+                }
             });
         });
     }
@@ -1105,7 +1120,7 @@ impl App {
         if ui.button(t!("Hintergrundbilder als PNG exportieren …", "Export wallpapers as PNG …")).on_hover_text(t!("Die fertigen Bilder je Monitor in einen Ordner speichern", "Save the finished per-monitor pictures into a folder")).clicked() {
             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                 self.export_dir = Some(dir.clone());
-                let _ = self.work.send(Work::Export(Job { profile: self.profile.clone(), monitors: self.monitors.clone(), skipped: self.settings.skipped, apply: false, force: false, protect: false, override_lock: false, zones: self.zones.clone(), zone_lines: self.settings.zone_lines, zone_color: self.settings.zone_color }, dir));
+                let _ = self.work.send(Work::Export(Job { profile: self.profile.clone(), monitors: self.monitors.clone(), skipped: self.settings.skipped, apply: false, force: false, protect: false, override_lock: false, zones: self.zones.clone(), zone_lines: self.settings.zone_lines, zone_color: self.settings.zone_color, zone_width: self.settings.zone_width }, dir));
                 self.say(t!("Exportiere …", "Exporting …"));
             }
             ui.close();
@@ -2323,10 +2338,10 @@ impl App {
         if l.fill {
             group(ui, t!("Farbe", "Color"), |ui| {
                 ui.horizontal(|ui| {
-                    ui.color_edit_button_srgb(&mut l.frame_a);
+                    color_button(ui, "fill_a", &mut l.frame_a);
                     ui.checkbox(&mut l.frame_grad, t!("Farbverlauf", "Gradient"));
                     if l.frame_grad {
-                        ui.color_edit_button_srgb(&mut l.frame_b);
+                        color_button(ui, "fill_b", &mut l.frame_b);
                     }
                 });
                 if l.frame_grad {
@@ -2419,10 +2434,10 @@ impl App {
                     ui.label(t!("Breite", "Width"));
                     ui.add(egui::DragValue::new(&mut fr.frame).range(1..=2000).speed(0.5).suffix(" px"));
                     ui.add_space(6.0);
-                    ui.color_edit_button_srgb(&mut fr.frame_a);
+                    color_button(ui, "mf_a", &mut fr.frame_a);
                     ui.checkbox(&mut fr.frame_grad, t!("Farbverlauf", "Gradient"));
                     if fr.frame_grad {
-                        ui.color_edit_button_srgb(&mut fr.frame_b);
+                        color_button(ui, "mf_b", &mut fr.frame_b);
                     }
                 });
                 if fr.frame_grad {
@@ -2485,7 +2500,7 @@ impl App {
             a.vignette = v.round() as u8;
             ui.horizontal(|ui| {
                 ui.label(t!("Tönung", "Tint"));
-                ui.color_edit_button_srgb(&mut a.tint);
+                color_button(ui, "tint", &mut a.tint);
                 let mut v = a.tint_amt as f32;
                 ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(40.0);
                 modern_slider(ui, &mut v, 0.0..=100.0, false);
@@ -2637,7 +2652,7 @@ impl App {
         group(ui, t!("Darstellung", "Appearance"), |ui| {
             ui.horizontal(|ui| {
                 ui.label(t!("Hintergrundfarbe", "Background colour"));
-                ui.color_edit_button_srgb(&mut p.background);
+                color_button(ui, "bg", &mut p.background);
             });
             ui.horizontal(|ui| {
                 ui.label(t!("Rahmenausgleich", "Bezel compensation"));
@@ -2784,32 +2799,89 @@ impl App {
 
     fn settings_window(&mut self, ctx: &egui::Context) {
         let Some(mut page) = self.page else { return };
+        // Beim Öffnen den Stand sichern (für „Verwerfen“)
+        if self.settings_backup.is_none() {
+            self.settings_backup = Some(self.settings.clone());
+        }
         let mut open = true;
-        egui::Window::new(t!("Einstellungen", "Settings")).open(&mut open).collapsible(false).resizable(false).default_width(620.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            ui.set_width(600.0);
-            ui.horizontal(|ui| {
-                for (p, l) in [(Page::General, t!("Allgemein", "General")), (Page::PowerToys, "PowerToys"), (Page::Updates, "Updates"), (Page::CommandLine, t!("Befehlszeile", "Command line")), (Page::Diagnosis, t!("Diagnose", "Diagnostics"))] {
-                    if ui.selectable_value(&mut page, p, l).clicked() && p == Page::Diagnosis {
-                        self.diagnose();
+        // Fenster frei vergrößerbar; Größe bleibt zwischen den Aufrufen erhalten
+        let mut keep = false;
+        let mut discard = false;
+        egui::Window::new(t!("Einstellungen", "Settings"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([680.0, 620.0])
+            .min_size([460.0, 320.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    for (p, l) in [(Page::General, t!("Allgemein", "General")), (Page::PowerToys, "PowerToys"), (Page::Updates, "Updates"), (Page::CommandLine, t!("Befehlszeile", "Command line")), (Page::Diagnosis, t!("Diagnose", "Diagnostics"))] {
+                        if ui.selectable_value(&mut page, p, l).clicked() && p == Page::Diagnosis {
+                            self.diagnose();
+                        }
                     }
-                }
-            });
-            ui.separator();
-            egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
-                ui.set_width(ui.available_width() - 6.0);
-                match page {
-                    Page::General => self.page_general(ui),
-                    Page::PowerToys => self.page_powertoys(ui),
-                    Page::Updates => self.page_updates(ui),
-                    Page::Diagnosis => self.page_diagnosis(ui),
-                    Page::CommandLine => {
-                        let mut t = crate::ipc::help();
-                        ui.add(egui::TextEdit::multiline(&mut t).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
+                });
+                ui.separator();
+                // Inhalt scrollt; die Fußzeile mit „Übernehmen“/„Verwerfen“ bleibt sichtbar
+                let foot = 46.0;
+                let body = (ui.available_height() - foot).max(140.0);
+                egui::ScrollArea::vertical().max_height(body).auto_shrink([false, false]).show(ui, |ui| {
+                    ui.set_width(ui.available_width() - 6.0);
+                    match page {
+                        Page::General => self.page_general(ui),
+                        Page::PowerToys => self.page_powertoys(ui),
+                        Page::Updates => self.page_updates(ui),
+                        Page::Diagnosis => self.page_diagnosis(ui),
+                        Page::CommandLine => {
+                            let mut t = crate::ipc::help();
+                            ui.add(egui::TextEdit::multiline(&mut t).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
+                        }
                     }
-                }
+                });
+                ui.separator();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if text_icon_button(ui, Icon::Check, t!("Übernehmen", "Apply"), true).clicked() {
+                        keep = true;
+                    }
+                    if text_icon_button(ui, Icon::Close, t!("Verwerfen", "Discard"), false).clicked() {
+                        discard = true;
+                    }
+                });
             });
-        });
-        self.page = open.then_some(page);
+        if discard {
+            self.discard_settings(ctx);
+            open = false;
+        }
+        if keep {
+            self.settings_backup = None;
+            self.save_settings();
+            open = false;
+        }
+        // Schließen über das Fensterkreuz behält die Änderungen
+        if !open {
+            self.settings_backup = None;
+            self.save_settings();
+            self.page = None;
+        } else {
+            self.page = Some(page);
+        }
+    }
+
+    /// „Verwerfen“: Einstellungen auf den Stand beim Öffnen zurücksetzen
+    fn discard_settings(&mut self, ctx: &egui::Context) {
+        if let Some(b) = self.settings_backup.take() {
+            let theme_changed = self.settings.theme != b.theme;
+            let shortcuts_changed = self.settings.shortcuts != b.shortcuts;
+            self.settings = b;
+            if theme_changed {
+                apply_theme(ctx, self.settings.theme);
+            }
+            if shortcuts_changed {
+                self.sync_shortcuts();
+            }
+            self.save_settings();
+        }
     }
 
     /// Aktueller Stand; wird höchstens einmal je Sekunde neu gelesen, da er auch in Windows änderbar ist
@@ -3101,16 +3173,6 @@ impl App {
                 s.schedule.push(Slot { hour: 8, min: 0, profile: profile_names.first().cloned().unwrap_or_default() });
             }
         });
-        group(ui, t!("FancyZones-Trenner", "FancyZones separators"), |ui| {
-            ui.checkbox(&mut s.zone_lines, t!("Zonen-Trenner als dünne Linien auf dem Bild einblenden", "Show zone separators as thin lines on the picture"));
-            if s.zone_lines {
-                ui.horizontal(|ui| {
-                    ui.label(t!("Farbe", "Color"));
-                    ui.color_edit_button_srgb(&mut s.zone_color);
-                });
-            }
-            hint(ui, t!("Zeichnet die Grenzen deiner PowerToys-FancyZones als feine Linien auf das Hintergrundbild.", "Draws the borders of your PowerToys FancyZones as fine lines onto the wallpaper."));
-        });
         if !self.settings.ignored.is_empty() {
             group(ui, t!("Ausgeblendete Monitore", "Hidden monitors"), |ui| {
                 hint(ui, t!("Diese Monitore blendet WandWerk aus – etwa Phantom-Monitore, die Windows meldet, obwohl keiner angeschlossen ist.", "WandWerk hides these monitors – e.g. phantom monitors Windows reports although none is connected."));
@@ -3160,6 +3222,25 @@ impl App {
             state(ui, "FancyZones", "FancyZones");
             ui.checkbox(&mut self.settings.zones, t!("Zonen auf den Monitoren zeigen und als Ablageflächen nutzen", "Show zones on the monitors and use them as drop targets"));
             hint(ui, t!("So bekommt jede Zone ihr eigenes Bild. Mit gedrückter Umschalttaste gilt der ganze Monitor.", "This way every zone gets its own picture. Hold Shift for the whole monitor."));
+            ui.add_space(6.0);
+            ui.checkbox(&mut self.settings.zone_lines, t!("Zonen-Trenner als dünne Linien auf dem Bild einblenden", "Show zone separators as thin lines on the picture"));
+            if self.settings.zone_lines {
+                ui.horizontal(|ui| {
+                    ui.label(t!("Farbe der Linien", "Line color"));
+                    color_button(ui, "zone", &mut self.settings.zone_color);
+                });
+                ui.horizontal(|ui| {
+                    ui.label(t!("Linienbreite", "Line width"));
+                    let mut autow = self.settings.zone_width == 0;
+                    if ui.checkbox(&mut autow, t!("automatisch", "automatic")).changed() {
+                        self.settings.zone_width = if autow { 0 } else { 3 };
+                    }
+                    if !autow {
+                        ui.add(egui::DragValue::new(&mut self.settings.zone_width).range(1..=40).speed(0.2).suffix(" px"));
+                    }
+                });
+            }
+            hint(ui, t!("Zeichnet die Grenzen deiner FancyZones als feine Linien auf das Hintergrundbild. Danach „Aktualisieren“ (F5) klicken. Nötig: FancyZones an und Zonen für den Monitor festgelegt.", "Draws the borders of your FancyZones as fine lines onto the wallpaper. Then click “Update” (F5). Needs: FancyZones on and zones defined for the monitor."));
         });
         group(ui, t!("PowerToys Run und Befehlspalette", "PowerToys Run and Command Palette"), |ui| {
             ui.horizontal(|ui| {

@@ -100,9 +100,10 @@ pub fn draw(canvas: &mut RgbaImage, img: &RgbaImage, area: R, l: &Layer) -> Resu
 }
 
 /// Dünne Trennlinien der FancyZones (x, y, w, h als Anteil) auf das fertige Bild zeichnen.
-pub fn zone_lines(canvas: &mut RgbaImage, zones: &[[f32; 4]], color: [u8; 3]) {
+pub fn zone_lines(canvas: &mut RgbaImage, zones: &[[f32; 4]], color: [u8; 3], width: u32) {
     let (w, h) = (canvas.width() as f64, canvas.height() as f64);
-    let t = (w.min(h) / 500.0).round().max(2.0) as i64;
+    // 0 = automatisch nach Monitorgröße
+    let t = if width == 0 { (w.min(h) / 500.0).round().max(2.0) as i64 } else { width as i64 };
     let col = Rgba([color[0], color[1], color[2], 255]);
     let mut bar = |x0: i64, y0: i64, x1: i64, y1: i64| {
         for y in y0.max(0)..y1.min(canvas.height() as i64) {
@@ -416,7 +417,7 @@ mod tests {
     #[test]
     fn zone_lines_mark_borders() {
         let mut c = canvas(100, 100);
-        zone_lines(&mut c, &[[0.0, 0.0, 0.5, 1.0]], [255, 255, 0]);
+        zone_lines(&mut c, &[[0.0, 0.0, 0.5, 1.0]], [255, 255, 0], 0);
         // Rechte Kante der Zone bei x≈50 bekommt eine Linie
         assert_eq!(c.get_pixel(49, 50).0, [255, 255, 0, 255]);
         // Mitte der Zone bleibt unberührt (Hintergrund)
