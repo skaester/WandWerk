@@ -26,6 +26,8 @@ pub enum Event {
     Restored(usize),
     Failed(String),
     Diagnosis(String),
+    /// Dieses Programm verwaltet das Wallpaper und überstimmt WandWerk (None = keins mehr)
+    Manager(Option<&'static str>),
     Thumb { key: ThumbKey, result: Result<Thumb, String> },
     Update(Result<Option<crate::update::Manifest>, String>),
     UpdateReady(crate::update::Manifest, PathBuf),
@@ -271,6 +273,7 @@ impl Engine {
             match self.guards.entry(m.id.clone()).or_default().ask(Instant::now()) {
                 Verdict::Restore => {}
                 Verdict::GiveUp => {
+                    self.out.send(Event::Manager(desktop::manager_of(current.as_deref().unwrap_or_default(), &desktop::processes())));
                     self.out.send(Event::Failed(tf!("{}: Ein anderes Programm ändert das Wallpaper immer wieder – Schutz pausiert bis „Anwenden“", "{}: another program keeps changing the wallpaper – protection paused until “Apply”", m.name)));
                     return Ok(Done::Nothing);
                 }
@@ -307,17 +310,29 @@ impl Engine {
         }
         let refused = match desktop::set_wallpaper(&m.id, &file) {
             Err(e) => Some(e),
-            // Windows kann Erfolg melden und trotzdem nichts ändern: nachsehen
-            Ok(()) => unchanged(&m.id, before.as_deref(), &file).then(|| t!("Windows hat das Bild nicht übernommen", "Windows did not accept the picture").to_string()),
+            // Windows kann Erfolg melden und trotzdem nichts ändern, oder ein anderes Programm ist schneller
+            Ok(()) => overruled(m, before.as_deref(), &file).map(|c| {
+                let who = desktop::wallpaper_policy().is_empty().then(|| desktop::manager_of(&c, &desktop::processes())).flatten();
+                self.out.send(Event::Manager(who));
+                match who {
+                    Some(p) => tf!("{p} setzt sein eigenes Wallpaper – siehe Hinweis über den Monitoren", "{p} sets its own wallpaper – see the note above the monitors"),
+                    None => t!("Windows hat das Bild nicht übernommen", "Windows did not accept the picture").to_string(),
+                }
+            }),
         };
         if let Some(e) = refused {
-            let hint = if desktop::wallpaper_policy().is_empty() { t!("siehe Menü → Diagnose", "see menu → Diagnostics") } else { t!("eine Richtlinie gibt das Wallpaper vor", "a policy prescribes the wallpaper") };
-            let e = format!("{e} – {hint}");
+            let e = if !desktop::wallpaper_policy().is_empty() {
+                format!("{e} – {}", t!("eine Richtlinie gibt das Wallpaper vor", "a policy prescribes the wallpaper"))
+            } else {
+                format!("{e} ({})", t!("Einzelheiten: Menü → Diagnose", "details: menu → Diagnostics"))
+            };
             self.last.remove(&m.id);
             self.refused.insert(m.id.clone(), (file, e.clone()));
             return Err(e);
         }
-        self.refused.remove(&m.id);
+        if self.refused.remove(&m.id).is_some() {
+            self.out.send(Event::Manager(None));
+        }
         self.last.insert(m.id.clone(), file);
         Ok(if restore { Done::Restored } else { Done::Set })
     }
@@ -355,18 +370,36 @@ impl Engine {
     }
 }
 
-/// Zeigt Windows kurz nach dem Setzen immer noch genau das alte Bild?
-fn unchanged(id: &str, before: Option<&str>, file: &Path) -> bool {
+/// Was nach dem letzten Setzen je Monitor geschah (für die Diagnose)
+pub static TRACE: Mutex<Vec<String>> = Mutex::new(vec![]);
+
+/// Nach dem Setzen beobachten, ob das Bild stehen bleibt. `Some(Bild)` = Windows zeigt ein fremdes.
+fn overruled(m: &Monitor, before: Option<&str>, file: &Path) -> Option<String> {
     let name = file.to_string_lossy();
-    // War dasselbe Bild schon vorher eingestellt, lässt sich nichts erkennen
-    let Some(before) = before.filter(|b| !b.eq_ignore_ascii_case(&name)) else { return false };
-    for _ in 0..10 {
-        if desktop::get_wallpaper(id).is_none_or(|c| c != before) {
-            return false;
+    let ours = |c: &str| c.eq_ignore_ascii_case(&name);
+    let start = Instant::now();
+    let mut seen: Vec<(u128, String)> = vec![];
+    // Bleibt es eine halbe Sekunde stehen, ist es gut; bis zu 1,5 Sekunden darf Windows sich Zeit lassen
+    let mut good = None;
+    let result = loop {
+        let Some(c) = desktop::get_wallpaper(&m.id) else { break None };
+        if seen.last().is_none_or(|s| s.1 != c) {
+            seen.push((start.elapsed().as_millis(), c.clone()));
         }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    true
+        good = if ours(&c) { good.or(Some(Instant::now())) } else { None };
+        if good.is_some_and(|g| g.elapsed() > Duration::from_millis(500)) {
+            break None;
+        }
+        if start.elapsed() > Duration::from_millis(1500) {
+            // Nur melden, was sicher fremd ist: das alte Bild oder eines, das unseres verdrängt hat
+            break (!ours(&c) && (before == Some(c.as_str()) || seen.iter().any(|s| ours(&s.1)))).then_some(c);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut t = TRACE.lock().unwrap_or_else(|e| e.into_inner());
+    t.retain(|l| !l.starts_with(&format!("{}:", m.name)));
+    t.push(format!("{}: {}", m.name, seen.iter().map(|(ms, c)| format!("{ms} ms {c}")).collect::<Vec<_>>().join(" -> ")));
+    result
 }
 
 fn write_png(p: &Path, img: &RgbaImage) -> Result<(), String> {

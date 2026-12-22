@@ -79,7 +79,8 @@ dem Schalter an, den Explorer neu zu starten.
 ## Wenn das Wallpaper sich nicht ändert
 
 Gibt eine Firmen-Richtlinie das Wallpaper vor (Gruppenrichtlinie oder Intune), kann WandWerk es nicht ändern, auch nicht mit
-Administratorrechten; das kann nur die IT freigeben. WandWerk zeigt dann einen Hinweis über den Monitoren. In allen
+Administratorrechten; das kann nur die IT freigeben. WandWerk zeigt dann einen Hinweis über den Monitoren. Ebenso, wenn ein anderes Programm (z. B. DisplayFusion, UltraMon, Wallpaper
+Engine) das Wallpaper selbst verwaltet: Dessen Wallpaper-Funktion muss ausgeschaltet werden, es kann immer nur eines gelten. In allen
 anderen Fällen hilft ☰ → Diagnose: ein kopierbarer Bericht mit den Antworten und Fehlercodes von Windows.
 
 ## PowerToys

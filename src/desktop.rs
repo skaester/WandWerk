@@ -28,6 +28,25 @@ pub fn parse_edid(e: &[u8]) -> (String, String) {
     (serial, text(0xfc))
 }
 
+/// Programme, die das Wallpaper selbst verwalten: (Name, Prozess, Kennzeichen im Bildpfad)
+const MANAGERS: &[(&str, &str, &str)] = &[
+    ("DisplayFusion", "displayfusion", "displayfusion"),
+    ("UltraMon", "ultramon", "ultramon"),
+    ("Wallpaper Engine", "wallpaper64", "wallpaper_engine"),
+    ("Wallpaper Engine", "wallpaper32", "wallpaper_engine"),
+    ("Lively Wallpaper", "lively", "lively wallpaper"),
+    ("Bing Wallpaper", "bingwallpaperapp", "bingwallpaper"),
+    ("John’s Background Switcher", "backgroundswitcher", "johnsbackgroundswitcher"),
+    ("Actual Multiple Monitors", "actualmultiplemonitorscenter", "actual tools"),
+];
+
+/// Welches Programm steckt hinter dem fremden Bild? Der Bildpfad ist der beste Hinweis, sonst zählen laufende Programme.
+pub fn manager_of(picture: &str, processes: &[String]) -> Option<&'static str> {
+    let p = picture.to_lowercase();
+    let running = |exe: &str| processes.iter().any(|x| x.to_lowercase().trim_end_matches(".exe") == exe);
+    MANAGERS.iter().find(|m| p.contains(m.2)).or_else(|| MANAGERS.iter().find(|m| running(m.1))).map(|m| m.0)
+}
+
 /// Bilddiagonale in Zoll aus den EDID-Daten; 0, wenn sie fehlt oder nicht zum Seitenverhältnis passt
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn edid_inch(e: &[u8], w: i32, h: i32) -> f32 {
@@ -252,6 +271,23 @@ mod win {
         Ok(())
     }
 
+    /// Namen aller laufenden Programme
+    pub fn processes() -> Vec<String> {
+        use windows::Win32::System::Diagnostics::ToolHelp::*;
+        let mut v = vec![];
+        unsafe {
+            let Ok(h) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return v };
+            let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut ok = Process32FirstW(h, &mut e).is_ok();
+            while ok {
+                v.push(wide(&e.szExeFile));
+                ok = Process32NextW(h, &mut e).is_ok();
+            }
+            let _ = CloseHandle(h);
+        }
+        v
+    }
+
     fn explain(e: &windows::core::Error) -> String {
         format!("{} (0x{:08X})", e.message(), e.code().0 as u32)
     }
@@ -285,6 +321,11 @@ mod win {
         o.push(format!("Administratorrechte: {}", unsafe { IsUserAnAdmin().as_bool() }));
         let p = wallpaper_policy();
         o.push(if p.is_empty() { "Richtlinien: keine gefunden".into() } else { format!("Richtlinien:\n{}", p.iter().map(|x| format!("  {} – {}", x.0, x.1)).collect::<Vec<_>>().join("\n")) });
+        let all = processes();
+        let mut known: Vec<&str> = all.iter().filter_map(|p| manager_of("", std::slice::from_ref(p))).collect();
+        known.sort();
+        known.dedup();
+        o.push(format!("Laufende Wallpaper-Programme: {}", if known.is_empty() { "keine bekannten".into() } else { known.join(", ") }));
         let d = RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Control Panel\Desktop").and_then(|k| k.get_value::<String, _>("WallPaper"));
         o.push(format!("Control Panel\\Desktop WallPaper: {}", d.unwrap_or_else(|e| e.to_string())));
         unsafe {
@@ -599,14 +640,18 @@ mod sim {
         std::fs::read_to_string(home().join(format!("desktop-{id}.txt"))).ok()
     }
     pub fn set_wallpaper(id: &str, file: &Path) -> Result<(), String> {
-        // Datei `richtlinie`: Windows meldet Erfolg, ändert aber nichts
-        if home().join("richtlinie").exists() {
+        // Richtlinie oder DisplayFusion: Windows meldet Erfolg, ändert aber nichts
+        if home().join("richtlinie").exists() || home().join("programme").exists() {
             return Ok(());
         }
         std::fs::write(home().join(format!("desktop-{id}.txt")), file.display().to_string()).map_err(|e| e.to_string())
     }
     pub fn wallpaper_policy() -> Vec<(String, String)> {
         std::fs::read_to_string(home().join("richtlinie")).map(|t| vec![(t!("Desktophintergrund vorgegeben", "Desktop wallpaper is prescribed").into(), t.trim().to_string())]).unwrap_or_default()
+    }
+    /// Datei `programme`: ein Programm je Zeile
+    pub fn processes() -> Vec<String> {
+        std::fs::read_to_string(home().join("programme")).unwrap_or_default().lines().map(String::from).collect()
     }
     pub fn diagnose() -> String {
         format!("Simulation\nRichtlinien: {:?}", wallpaper_policy())
@@ -676,6 +721,16 @@ mod tests {
         e[90..108].copy_from_slice(b"\0\0\0\xfc\0DELL U2720Q\n ");
         assert_eq!(parse_edid(&e), ("ABC123".into(), "DELL U2720Q".into()));
         assert_eq!(parse_edid(&e[..50]), Default::default());
+    }
+
+    #[test]
+    fn finds_wallpaper_managers() {
+        let run = ["explorer.exe".to_string(), "DisplayFusion.exe".to_string()];
+        assert_eq!(manager_of(r"C:\Users\x\AppData\Local\DisplayFusion\WallpaperGenerated_2_Full.png", &[]), Some("DisplayFusion"));
+        assert_eq!(manager_of(r"C:\Bilder\a.jpg", &run), Some("DisplayFusion"));
+        // Der Pfad zählt mehr als ein zufällig laufendes Programm
+        assert_eq!(manager_of(r"C:\x\Realtime Soft\UltraMon\UltraMon Wallpaper.bmp", &run), Some("UltraMon"));
+        assert_eq!(manager_of(r"C:\Bilder\a.jpg", &run[..1]), None);
     }
 
     #[test]

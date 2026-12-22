@@ -102,6 +102,8 @@ pub struct App {
     /// Richtlinien der IT, die das Wallpaper betreffen
     policy: Vec<(String, String)>,
     diagnosis: String,
+    /// Programm, das unser Wallpaper überschreibt
+    manager: Option<&'static str>,
     /// Taskleisten-Einstellung von Windows und wann sie zuletzt gelesen wurde
     taskbar: (desktop::Taskbar, Instant),
     taskbar_set: Option<Instant>,
@@ -176,6 +178,7 @@ impl App {
             taskbar_set: None,
             policy: desktop::wallpaper_policy(),
             diagnosis: String::new(),
+            manager: None,
             update: None,
             update_busy: false,
             update_msg: String::new(),
@@ -486,6 +489,7 @@ impl App {
                 }
                 Event::Restored(n) => self.status = (tf!("Ein anderes Programm hatte das Wallpaper geändert – auf {n} Monitor(en) wiederhergestellt", "Another program had changed the wallpaper – restored on {n} monitor(s)"), Some(true)),
                 Event::Diagnosis(t) => self.diagnosis = t,
+                Event::Manager(m) => self.manager = m,
                 Event::Failed(e) => self.status = (e, Some(false)),
                 Event::Thumb { key, result } => {
                     let t = match result {
@@ -1035,6 +1039,8 @@ impl App {
         }
         if !self.policy.is_empty() {
             self.policy_banner(ui);
+        } else if let Some(m) = self.manager {
+            self.manager_banner(ui, m);
         }
         let all = ui.available_rect_before_wrap();
         self.span_rect = Rect::from_min_max(pos2(all.left(), all.bottom() - 46.0), all.max);
@@ -1946,7 +1952,8 @@ impl App {
         let out = self.out.clone();
         std::thread::spawn(move || {
             desktop::init_thread();
-            out.send(Event::Diagnosis(desktop::diagnose()));
+            let trace = worker::TRACE.lock().map(|t| t.join("\n  ")).unwrap_or_default();
+            out.send(Event::Diagnosis(format!("{}\nNach dem letzten Setzen:\n  {trace}", desktop::diagnose())));
         });
     }
 
@@ -1976,6 +1983,28 @@ impl App {
                 self.page = Some(Page::Diagnosis);
                 self.diagnose();
             }
+        });
+    }
+
+    /// Hinweis, wenn ein anderes Programm das Wallpaper verwaltet
+    fn manager_banner(&mut self, ui: &mut Ui, name: &str) {
+        let how = match name {
+            "DisplayFusion" => t!("Öffne in DisplayFusion die Einstellungen für den Desktophintergrund und entferne den Haken bei „DisplayFusion darf den Desktophintergrund verwalten“ (englisch: “Allow DisplayFusion to manage the Desktop Wallpaper”). Alles andere in DisplayFusion kann bleiben.", "Open the desktop wallpaper settings in DisplayFusion and clear “Allow DisplayFusion to manage the Desktop Wallpaper”. Everything else in DisplayFusion can stay.").to_string(),
+            _ => tf!("Schalte dort die Wallpaper-Funktion aus oder beende {name}.", "Turn off its wallpaper function or quit {name}."),
+        };
+        egui::Frame::new().fill(surface(ui)).stroke(Stroke::new(1.0, err_color(ui.visuals().dark_mode))).corner_radius(8.0).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(tf!("{name} überschreibt das Wallpaper von WandWerk", "{name} overrides WandWerk’s wallpaper")).font(FontId::new(14.0, semi())));
+            ui.label(how);
+            ui.horizontal(|ui| {
+                if ui.button(t!("Erledigt – erneut anwenden", "Done – apply again")).clicked() {
+                    self.send_job(true, true);
+                }
+                if ui.button(t!("Diagnose …", "Diagnostics …")).clicked() {
+                    self.page = Some(Page::Diagnosis);
+                    self.diagnose();
+                }
+            });
         });
     }
 

@@ -15,7 +15,7 @@ Aussehen wie StartFolge/myMagic (Bausteine in `src/style.rs`, Richtlinie: `DESIG
 - Alles für die Auslieferung: `installer/build.sh` → `dist/` (braucht `mingw-w64`, `nsis`)
 - Oberfläche unter Linux: Xvfb + xdotool (`mesa-vulkan-drivers` nötig); Ablage `WANDWERK_HOME=<Ordner>`, Monitore in
   `<Ordner>/monitore.txt` („1920x1080+0+0:Name:Modell:Serie:Zoll;…“, im Betrieb änderbar), dunkles Windows-Design = Datei `<Ordner>/dunkel`,
-  Wallpaper-Richtlinie = Datei `<Ordner>/richtlinie`,
+  Wallpaper-Richtlinie = Datei `<Ordner>/richtlinie`, fremde Wallpaper-Programme = Datei `<Ordner>/programme`,
   PowerToys-Daten `WANDWERK_POWERTOYS=<Ordner>`
 
 ## Auslieferung
