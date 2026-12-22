@@ -181,9 +181,11 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(&[(2.0, 12.0), (14.0, 12.0)]);
         }
         Icon::Monitor => {
-            rrect(1.5, 2.5, 13.0, 8.5, 1.2);
-            line(&[(5.5, 14.0), (10.5, 14.0)]);
-            line(&[(8.0, 11.0), (8.0, 14.0)]);
+            // Bildschirm mit Fuß, linke Hälfte gefüllt (= hell/dunkel automatisch), wie in my_Magic
+            rrect(1.0, 2.0, 14.0, 9.0, 1.5);
+            p.rect_filled(Rect::from_min_max(t(2.2, 3.2), t(6.8, 9.8)), CornerRadius::same((0.5 * s).max(1.0) as u8), color);
+            line(&[(8.0, 11.0), (8.0, 13.5)]);
+            line(&[(4.5, 14.0), (11.5, 14.0)]);
         }
     }
 }

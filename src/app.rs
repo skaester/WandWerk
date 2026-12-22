@@ -60,6 +60,7 @@ enum Page {
 enum Ask {
     New(String),
     Rename(String),
+    SaveAs(String),
     Delete,
 }
 
@@ -393,6 +394,24 @@ impl App {
             1 => main,
             n => tf!("{n} Monitore – {main}", "{n} monitors – {main}"),
         })
+    }
+
+    /// Den aktuellen Stand als Kopie unter neuem Namen speichern (Speichern unter).
+    fn save_as(&mut self, name: &str) {
+        self.save();
+        let mut p = self.profile.clone();
+        p.name = self.unique_name(name.trim());
+        p.auto = false;
+        match self.store.save(&p) {
+            Ok(()) => {
+                self.profiles.push(p.clone());
+                self.profiles.sort_by_key(|p| p.name.to_lowercase());
+                self.open_profile(&p.name);
+                self.sync_shortcuts();
+                self.say(tf!("Als „{}“ gespeichert", "Saved as “{}”", p.name));
+            }
+            Err(e) => self.status = (e, Some(false)),
+        }
     }
 
     fn create_profile(&mut self, name: &str, auto: bool) {
@@ -800,17 +819,15 @@ impl App {
             let save = icon_button(ui, Icon::Download, t!("Speichern", "Save"), 34.0);
             egui::Popup::menu(&save).show(|ui| {
                 ui.set_min_width(230.0);
-                if ui.button(t!("Als neues Profil speichern", "Save as new profile")).clicked() {
+                if menu_item(ui, t!("Speichern", "Save"), t!("Strg+S", "Ctrl+S")).clicked() {
                     self.save();
-                    let mut p = self.profile.clone();
-                    p.name = self.unique_name(&tf!("{} (Kopie)", "{} (copy)", p.name.trim()));
-                    p.auto = false;
-                    if self.store.save(&p).is_ok() {
-                        self.profiles.push(p.clone());
-                        self.open_profile(&p.name);
-                    }
+                    self.say(t!("Profil gespeichert", "Profile saved"));
                 }
-                if ui.button(t!("Profil als Datei exportieren …", "Export profile to file …")).clicked() {
+                if menu_item(ui, t!("Speichern unter …", "Save as …"), t!("Strg+Umschalt+S", "Ctrl+Shift+S")).clicked() {
+                    self.ask = Some(Ask::SaveAs(tf!("{} (Kopie)", "{} (copy)", self.profile.name.trim())));
+                }
+                ui.separator();
+                if ui.button(t!("Als Datei exportieren …", "Export to file …")).clicked() {
                     let f = rfd::FileDialog::new().set_file_name(format!("{}.toml", file_stem(&self.profile.name))).save_file();
                     if let Some(f) = f {
                         let r = toml::to_string_pretty(&self.profile).map_err(|e| e.to_string()).and_then(|t| std::fs::write(f, t).map_err(|e| e.to_string()));
@@ -820,8 +837,6 @@ impl App {
                         }
                     }
                 }
-                ui.separator();
-                hint(ui, t!("Änderungen werden automatisch gespeichert.", "Changes are saved automatically."));
             });
             vsep(ui);
             let mut pick = None;
@@ -2725,6 +2740,15 @@ impl App {
                     }
                     go = ui.input(|i| i.key_pressed(egui::Key::Enter));
                 }
+                Ask::SaveAs(n) => {
+                    ui.heading(t!("Speichern unter", "Save as"));
+                    hint(ui, t!("Speichert eine Kopie unter neuem Namen.", "Saves a copy under a new name."));
+                    let e = ui.add(egui::TextEdit::singleline(n).desired_width(f32::INFINITY));
+                    if !e.has_focus() && !e.lost_focus() {
+                        e.request_focus();
+                    }
+                    go = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                }
                 Ask::Delete => {
                     ui.heading(t!("Profil löschen?", "Delete profile?"));
                     ui.label(tf!("„{}“ wird gelöscht. Die Bilddateien bleiben erhalten.", "“{}” will be deleted. The picture files are kept.", self.saved.name));
@@ -2735,6 +2759,7 @@ impl App {
                 let l = match ask {
                     Ask::Delete => t!("Löschen", "Delete"),
                     Ask::Rename(_) => t!("Umbenennen", "Rename"),
+                    Ask::SaveAs(_) => t!("Speichern", "Save"),
                     Ask::New(_) => t!("Anlegen", "Create"),
                 };
                 go |= ui.button(l).clicked();
@@ -2750,6 +2775,8 @@ impl App {
                     self.save();
                 }
                 Ask::Rename(_) => {}
+                Ask::SaveAs(n) if !n.trim().is_empty() => self.save_as(&n),
+                Ask::SaveAs(_) => {}
                 Ask::Delete => self.delete_profile(),
             }
         } else if keep && !r.should_close() {
@@ -2794,6 +2821,13 @@ impl App {
         }
         if hit(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || hit(Modifiers::COMMAND, Key::Y) {
             self.do_redo();
+        }
+        if hit(Modifiers::COMMAND | Modifiers::SHIFT, Key::S) {
+            self.ask = Some(Ask::SaveAs(tf!("{} (Kopie)", "{} (copy)", self.profile.name.trim())));
+        }
+        if hit(Modifiers::COMMAND, Key::S) {
+            self.save();
+            self.say(t!("Profil gespeichert", "Profile saved"));
         }
         if hit(Modifiers::COMMAND, Key::O) {
             self.pick(false, None);
