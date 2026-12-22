@@ -109,6 +109,8 @@ pub struct App {
     background_hidden: bool,
     /// Windows nimmt kein Bild an (vermutlich Vorgabe der IT)
     locked: bool,
+    /// Beim Start im Infobereich das Fenster für die ersten Frames sicher ausgeblendet halten
+    hide_frames: u8,
     /// Eigene Kontosperre wurde zuletzt erfolgreich übergangen (Bild gesetzt, Sperre kehrt aber zurück)
     lock_beaten: bool,
     /// Das ruhige Hinweis-Banner zur wiederkehrenden Sperre ausblenden
@@ -178,6 +180,7 @@ impl App {
             rx,
             tray: None,
             hidden,
+            hide_frames: if hidden { 3 } else { 0 },
             quitting: false,
             startup,
             status: (t!("Monitore werden erkannt …", "Detecting monitors …").into(), None),
@@ -2473,6 +2476,16 @@ impl App {
 impl eframe::App for App {
     /// Läuft auch bei ausgeblendetem Fenster
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        // Sicherheitsnetz: Zeigt das Fenstersystem ein beim Start versteckt gedachtes Fenster
+        // trotzdem an (manche Windows-Versionen ignorieren with_visible beim Erzeugen),
+        // blenden wir es in den ersten Frames aktiv wieder aus – ohne den Fokus zu nehmen.
+        if self.hide_frames > 0 {
+            self.hide_frames -= 1;
+            if self.hidden {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                ctx.request_repaint();
+            }
+        }
         self.events();
         self.settle();
         if tray::QUIT.swap(false, std::sync::atomic::Ordering::Relaxed) {

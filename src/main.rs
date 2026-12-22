@@ -55,6 +55,9 @@ fn main() -> eframe::Result {
             .with_min_inner_size([900.0, 560.0])
             .with_drag_and_drop(true)
             .with_visible(!hidden)
+            // Ein aktiviertes Fenster würde Windows trotz with_visible(false) zeigen und den Fokus stehlen.
+            // Beim Start im Infobereich (Autostart, --tray) also nicht aktivieren.
+            .with_active(!hidden)
             .with_icon(egui::IconData { rgba, width: n, height: n }),
         ..Default::default()
     };
