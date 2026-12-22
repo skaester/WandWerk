@@ -15,6 +15,7 @@ pub enum Icon {
     Mirror,
     Copy,
     Undo,
+    Redo,
     Sun,
     Moon,
     Monitor,
@@ -91,6 +92,16 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 pts.push(t(9.5 + 4.0 * a.cos(), 10.0 + 4.0 * a.sin()));
             }
             pts.push(t(7.0, 14.0));
+            p.add(Shape::line(pts, st));
+        }
+        Icon::Redo => {
+            line(&[(11.0, 3.0), (14.0, 6.0), (11.0, 9.0)]);
+            let mut pts = vec![t(14.0, 6.0), t(6.5, 6.0)];
+            for i in 0..=12 {
+                let a = -std::f32::consts::FRAC_PI_2 + i as f32 / 12.0 * std::f32::consts::PI;
+                pts.push(t(6.5 - 4.0 * a.cos(), 10.0 + 4.0 * a.sin()));
+            }
+            pts.push(t(9.0, 14.0));
             p.add(Shape::line(pts, st));
         }
         Icon::Sun => {

@@ -85,6 +85,11 @@ pub struct App {
     sel: Sel,
     tab_profile: bool,
     undo: Vec<Profile>,
+    redo: Vec<Profile>,
+    /// Suchtext der Bilderleiste
+    lib_search: String,
+    /// Fenster „Tastenkürzel“ offen
+    help: bool,
     last_edit: Option<Instant>,
     /// Offene Änderung: nach kurzer Ruhe speichern und anwenden
     pending: Option<Instant>,
@@ -179,6 +184,9 @@ impl App {
             sel: Sel::None,
             tab_profile: false,
             undo: vec![],
+            redo: vec![],
+            lib_search: String::new(),
+            help: false,
             last_edit: None,
             pending: None,
             previewed: None,
@@ -346,6 +354,7 @@ impl App {
         self.saved = p.clone();
         self.profile = p;
         self.undo.clear();
+        self.redo.clear();
         self.last_edit = None;
         self.sel = Sel::None;
         self.moving = None;
@@ -681,11 +690,22 @@ impl App {
 
     fn remember(&mut self, path: &Path, folder: bool) -> usize {
         let p = path.display().to_string();
+        let now = now_secs();
         if let Some(i) = self.settings.library.iter().position(|l| l.path == p) {
+            self.settings.library[i].used = now;
             return i;
         }
-        self.settings.library.insert(0, LibItem { path: p, folder });
-        self.settings.library.truncate(60);
+        self.settings.library.insert(0, LibItem { path: p, folder, fav: false, used: now });
+        // Beim Kürzen zuerst die ältesten Nicht-Favoriten entfernen
+        while self.settings.library.len() > 60 {
+            let drop = self.settings.library.iter().enumerate().filter(|(_, l)| !l.fav).min_by_key(|(_, l)| l.used).map(|(i, _)| i);
+            match drop {
+                Some(i) => {
+                    self.settings.library.remove(i);
+                }
+                None => break,
+            }
+        }
         0
     }
 
@@ -857,6 +877,9 @@ impl App {
                 {
                     self.command(Cmd::NextImage);
                 }
+                if !self.redo.is_empty() && icon_button(ui, Icon::Redo, t!("Wiederholen (Strg+Y)", "Redo (Ctrl+Y)"), 34.0).clicked() {
+                    self.do_redo();
+                }
                 if !self.undo.is_empty() && icon_button(ui, Icon::Undo, t!("Rückgängig (Strg+Z)", "Undo (Ctrl+Z)"), 34.0).clicked() {
                     self.do_undo();
                 }
@@ -885,7 +908,15 @@ impl App {
 
     fn do_undo(&mut self) {
         if let Some(p) = self.undo.pop() {
-            self.profile = p;
+            self.redo.push(std::mem::replace(&mut self.profile, p));
+            self.last_edit = None;
+            self.sel = Sel::None;
+            self.pending = Some(Instant::now());
+        }
+    }
+    fn do_redo(&mut self) {
+        if let Some(p) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.profile, p));
             self.last_edit = None;
             self.sel = Sel::None;
             self.pending = Some(Instant::now());
@@ -917,6 +948,10 @@ impl App {
                 }
                 ui.close();
             }
+        }
+        if ui.button(t!("Tastenkürzel …", "Keyboard shortcuts …")).clicked() {
+            self.help = true;
+            ui.close();
         }
         ui.separator();
         self.restart_button(ui);
@@ -951,10 +986,23 @@ impl App {
                 }
             });
         });
+        if self.settings.library.len() > 5 {
+            ui.add_space(4.0);
+            ui.add(egui::TextEdit::singleline(&mut self.lib_search).desired_width(f32::INFINITY).hint_text(t!("Suchen …", "Search …")));
+        }
         ui.add_space(4.0);
         let mut remove = None;
+        let mut togglefav = None;
+        let q = self.lib_search.trim().to_lowercase();
+        let mut order: Vec<usize> = (0..self.settings.library.len())
+            .filter(|&i| q.is_empty() || Path::new(&self.settings.library[i].path).file_name().unwrap_or_default().to_string_lossy().to_lowercase().contains(&q))
+            .collect();
+        order.sort_by_key(|&i| {
+            let it = &self.settings.library[i];
+            (!it.fav, std::cmp::Reverse(it.used), i)
+        });
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            for i in 0..self.settings.library.len() {
+            for i in order {
                 let it = self.settings.library[i].clone();
                 let w = ui.available_width() - 4.0;
                 let (r, resp) = ui.allocate_exact_size(vec2(w, if it.folder { 46.0 } else { 112.0 }), Sense::click_and_drag());
@@ -995,8 +1043,15 @@ impl App {
                     }
                     text_in(ui, Rect::from_min_max(pos2(r.left() + 8.0, r.bottom() - 22.0), pos2(r.right() - 8.0, r.bottom() - 4.0)), &name, 12.0, if missing { err_color(v.dark_mode) } else { v.text_color() });
                 }
+                if it.fav {
+                    ui.painter().text(pos2(r.right() - 13.0, r.top() + 11.0), egui::Align2::CENTER_CENTER, "★", FontId::proportional(15.0), accent(ui));
+                }
                 resp.dnd_set_drag_payload(Drag::Library(i));
                 resp.context_menu(|ui| {
+                    let lbl = if it.fav { t!("Favorit entfernen", "Remove favourite") } else { t!("Als Favorit anheften", "Pin as favourite") };
+                    if ui.button(lbl).clicked() {
+                        togglefav = Some(i);
+                    }
                     if let Some(t) = self.selected_target()
                         && ui.button(t!("Auf die Auswahl legen", "Place on the selection")).clicked()
                     {
@@ -1036,6 +1091,9 @@ impl App {
                 self.pick(false, None);
             }
         });
+        if let Some(i) = togglefav {
+            self.settings.library[i].fav = !self.settings.library[i].fav;
+        }
         if let Some(i) = remove {
             self.settings.library.remove(i);
         }
@@ -1484,11 +1542,26 @@ impl App {
 
     /// Einen (z. B. Phantom-)Monitor ausblenden
     fn ignore_monitor(&mut self, key: &str) {
-        let Some(name) = self.all_mons.iter().find(|m| m.key == key).map(|m| m.name.clone()) else { return };
+        // Name aus der Live-Liste oder dem Profil holen; notfalls den Schlüssel nehmen – nie abbrechen
+        let name = self
+            .all_mons
+            .iter()
+            .chain(self.profile.setup.iter())
+            .find(|m| m.key == key)
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| key.to_string());
         self.settings.ignored.insert(key.to_string(), name.clone());
         self.save_settings();
-        self.reselect_monitors();
-        self.say(tf!("Monitor „{name}“ wird ausgeblendet", "Monitor “{name}” is now hidden"));
+        if self.sel == Sel::Monitor(key.to_string()) {
+            self.sel = Sel::None;
+        }
+        // Sofort aus Live-Liste und Vorschau nehmen, auch wenn der Monitor nur im Profil steht
+        self.monitors.retain(|m| m.key != key);
+        self.detected = self.monitors.iter().map(|m| (m.key.clone(), m.inch)).collect();
+        self.profile.drop_monitor(key);
+        self.follow_geometry();
+        self.pending = Some(Instant::now());
+        self.say(tf!("Monitor „{name}“ ausgeblendet – wieder einblenden unter Einstellungen", "Monitor “{name}” hidden – show it again under Settings"));
     }
     /// Einen ausgeblendeten Monitor wieder anzeigen
     fn show_monitor(&mut self, key: &str) {
@@ -1528,7 +1601,7 @@ impl App {
                 self.remove_layer(i);
             }
         }
-        if self.monitors.len() > 1 {
+        if self.profile.setup.len() > 1 {
             ui.separator();
             if ui.button(t!("Diesen Monitor ausblenden", "Hide this monitor"))
                 .on_hover_text(t!("Für Phantom-Monitore, die Windows meldet, obwohl keiner angeschlossen ist. Wiederherstellen unter Einstellungen.", "For phantom monitors Windows reports although none is connected. Restore under Settings."))
@@ -1959,6 +2032,47 @@ impl App {
     }
 
     // ---------- Einstellungen und Dialoge ----------
+
+    fn help_window(&mut self, ctx: &egui::Context) {
+        if !self.help {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new(t!("Tastenkürzel", "Keyboard shortcuts")).open(&mut open).collapsible(false).resizable(false).default_width(420.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            let rows = [
+                ("F5", t!("Hintergrundbilder jetzt setzen", "Set the wallpapers now")),
+                ("Strg + Z", t!("Rückgängig", "Undo")),
+                ("Strg + Y / Strg + Umschalt + Z", t!("Wiederholen", "Redo")),
+                ("Strg + O", t!("Bilder hinzufügen", "Add pictures")),
+                (t!("Pfeiltasten", "Arrow keys"), t!("Ausgewähltes Bild fein verschieben", "Nudge the selected picture")),
+                (t!("Doppelklick auf Monitor", "Double-click a monitor"), t!("Position und Zoom zurücksetzen", "Reset position and zoom")),
+                (t!("Mausrad über Monitor", "Mouse wheel over a monitor"), t!("Bild zoomen", "Zoom the picture")),
+                ("Entf", t!("Ausgewähltes Bild entfernen", "Remove the selected picture")),
+            ];
+            let arr = [
+                (t!("Pfeiltasten (im Modus „Anordnen“)", "Arrow keys (in “Arrange” mode)"), t!("Monitor verschieben – mit Umschalt größere Schritte", "Move a monitor – hold Shift for larger steps")),
+                ("Esc", t!("Anordnen/Verschieben abbrechen", "Cancel arranging/moving")),
+            ];
+            egui::Grid::new("kuerzel").num_columns(2).spacing([18.0, 8.0]).show(ui, |ui| {
+                for (k, d) in rows {
+                    ui.label(RichText::new(k).strong());
+                    ui.label(d);
+                    ui.end_row();
+                }
+            });
+            ui.add_space(8.0);
+            ui.label(RichText::new(t!("Monitore anordnen", "Arranging monitors")).weak());
+            ui.add_space(4.0);
+            egui::Grid::new("kuerzel2").num_columns(2).spacing([18.0, 8.0]).show(ui, |ui| {
+                for (k, d) in arr {
+                    ui.label(RichText::new(k).strong());
+                    ui.label(d);
+                    ui.end_row();
+                }
+            });
+        });
+        self.help = open;
+    }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
         let Some(mut page) = self.page else { return };
@@ -2438,6 +2552,9 @@ impl App {
         if hit(Modifiers::COMMAND, Key::Z) {
             self.do_undo();
         }
+        if hit(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || hit(Modifiers::COMMAND, Key::Y) {
+            self.do_redo();
+        }
         if hit(Modifiers::COMMAND, Key::O) {
             self.pick(false, None);
         }
@@ -2597,6 +2714,7 @@ impl eframe::App for App {
         egui::Panel::right("eigenschaften").resizable(true).default_size(340.0).size_range(310.0..=520.0).frame(egui::Frame::new().fill(bar).inner_margin(Margin::same(14))).show(ui, |ui| self.props(ui));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(Margin::same(14))).show(ui, |ui| self.center(ui));
         self.settings_window(&ctx);
+        self.help_window(&ctx);
         self.dialogs(&ctx);
         self.paint_toast(&ctx);
 
@@ -2606,6 +2724,7 @@ impl eframe::App for App {
             let continuous = ctx.egui_wants_keyboard_input() || ctx.input(|i| i.pointer.any_down());
             if self.last_edit.is_none_or(|t| !continuous && t.elapsed() > Duration::from_millis(400) || t.elapsed() > Duration::from_secs(1)) && before.setup == self.profile.setup {
                 self.undo.push(before);
+                self.redo.clear();
                 if self.undo.len() > 100 {
                     self.undo.remove(0);
                 }

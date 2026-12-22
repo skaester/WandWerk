@@ -252,6 +252,17 @@ impl Profile {
     }
 
     /// Profil auf andere Monitore übertragen (Schlüssel der Ebenen umschreiben)
+    /// Einen Monitor aus dem Profil nehmen (ausgeblendeter/Phantom-Monitor)
+    pub fn drop_monitor(&mut self, key: &str) {
+        self.setup.retain(|m| m.key != key);
+        self.places.retain(|p| p.key != key);
+        // Einzelbilder dieses Monitors entfernen, Gesamtbilder behalten (Monitor nur aus der Mitgliederliste nehmen)
+        self.layers.retain(|l| l.is_span() || l.monitor != key);
+        for l in &mut self.layers {
+            l.members.retain(|m| m != key);
+        }
+    }
+
     pub fn adopt(&mut self, now: &[Monitor]) {
         let map = map_monitors(&self.setup, now);
         for l in &mut self.layers {

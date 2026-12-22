@@ -57,6 +57,10 @@ impl UpdateMode {
 pub struct LibItem {
     pub path: String,
     pub folder: bool,
+    /// Als Favorit oben angeheftet
+    pub fav: bool,
+    /// Zuletzt verwendet (Unix-Sekunden) – für die Sortierung
+    pub used: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
