@@ -869,7 +869,7 @@ impl App {
                     apply_theme(ui.ctx(), self.settings.theme);
                 }
                 let active = self.needs_apply();
-                let resp = text_icon_button(ui, Icon::Check, t!("Anwenden", "Apply"), active);
+                let resp = text_icon_button(ui, Icon::Check, t!("Speichern", "Save"), active);
                 let clicked = resp.clicked();
                 resp.on_hover_text(if active {
                     t!("F5 – Hintergrundbilder jetzt setzen", "F5 – set the wallpapers now")
