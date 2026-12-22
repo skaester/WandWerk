@@ -9,6 +9,7 @@ pub enum Icon {
     Span,
     Plus,
     Next,
+    Prev,
     Reset,
     Turn,
     Mirror,
@@ -59,6 +60,10 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Next => {
             p.add(Shape::convex_polygon(vec![t(3.0, 3.0), t(10.5, 8.0), t(3.0, 13.0)], color, Stroke::NONE));
             line(&[(12.5, 3.0), (12.5, 13.0)]);
+        }
+        Icon::Prev => {
+            p.add(Shape::convex_polygon(vec![t(13.0, 3.0), t(5.5, 8.0), t(13.0, 13.0)], color, Stroke::NONE));
+            line(&[(3.5, 3.0), (3.5, 13.0)]);
         }
         Icon::Reset | Icon::Turn => {
             // Kreispfeil; „Zurücksetzen“ gegen, „Drehen“ im Uhrzeigersinn

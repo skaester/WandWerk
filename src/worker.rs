@@ -2,7 +2,7 @@
 
 use crate::geometry::{self, R};
 use crate::ipc::{self, Cmd};
-use crate::model::{Layer, Monitor, Profile, slide_pick, slide_step};
+use crate::model::{Adj, Layer, Monitor, Profile, slide_pick, slide_step};
 use crate::store::Store;
 use crate::{desktop, powertoys, render};
 use image::{ImageEncoder, Rgba, RgbaImage};
@@ -35,6 +35,8 @@ pub enum Event {
     Thumb { key: ThumbKey, result: Result<Thumb, String> },
     Update(Result<Option<crate::update::Manifest>, String>),
     UpdateReady(crate::update::Manifest, PathBuf),
+    /// Fertige Bilder exportiert (Anzahl) oder Fehler
+    Exported(Result<usize, String>),
 }
 
 #[derive(Clone)]
@@ -100,6 +102,7 @@ pub struct Found {
     pub count: usize,
 }
 
+#[derive(Clone)]
 pub struct Job {
     pub profile: Profile,
     pub monitors: Vec<Monitor>,
@@ -112,6 +115,12 @@ pub struct Job {
     pub protect: bool,
     /// Eigene (HKCU) Sperre aufheben und ein Bild über alle Monitore setzen (klassischer Weg)
     pub override_lock: bool,
+    /// FancyZones je Monitor-Schlüssel (für die Trennlinien)
+    pub zones: HashMap<String, Vec<[f32; 4]>>,
+    /// FancyZones-Trenner als Linien einblenden
+    pub zone_lines: bool,
+    /// Farbe der Trennlinien
+    pub zone_color: [u8; 3],
 }
 
 /// Verhindert, dass WandWerk und ein anderes Programm sich endlos gegenseitig überschreiben
@@ -148,6 +157,8 @@ pub enum Work {
     Job(Job),
     /// Hintergrundbilder von vor WandWerk zurückholen
     Restore,
+    /// Fertige Bilder je Monitor als PNG in einen Ordner schreiben
+    Export(Job, PathBuf),
 }
 
 fn mtime(p: &Path) -> Result<u64, String> {
@@ -157,6 +168,10 @@ fn mtime(p: &Path) -> Result<u64, String> {
 
 pub fn resolve(l: &Layer, p: &Profile, skipped: u64, now: u64, salt: u64) -> Result<Found, String> {
     let path = PathBuf::from(&l.path);
+    if l.fill {
+        // Farbfläche braucht keine Bilddatei
+        return Ok(Found { mtime: 0, path: PathBuf::new(), count: 1 });
+    }
     if !l.folder {
         return Ok(Found { mtime: mtime(&path)?, path, count: 1 });
     }
@@ -190,6 +205,33 @@ fn render_dir_file(p: &str, dir: &Path) -> bool {
 /// Zuletzt geladenes Bild (Pfad, Änderungszeit, Drehung, Spiegelung) – beim Gesamtbild brauchen es alle Monitore
 type Decoded = Option<((PathBuf, u64, u8, bool), RgbaImage)>;
 
+/// Alle Ebenen eines Monitors auf die Leinwand zeichnen (Bild, Farbfläche, Gesamtbild).
+fn paint_layers(canvas: &mut RgbaImage, m: &Monitor, items: &[(&Layer, R, &Result<Found, String>)], cache: &mut Decoded, bg: [u8; 3]) -> Result<(), String> {
+    for (l, area, f) in items {
+        if l.fill {
+            let blank = RgbaImage::new(1, 1);
+            if l.is_span() {
+                render::draw_span(canvas, &blank, *area, l, &l.frame_for(&m.key), bg)?;
+            } else {
+                render::draw(canvas, &blank, *area, l)?;
+            }
+            continue;
+        }
+        let f = f.as_ref().map_err(|e| e.clone())?;
+        let key = (f.path.clone(), f.mtime, l.turns, l.mirror);
+        if cache.as_ref().is_none_or(|c| c.0 != key) {
+            *cache = Some((key, render::load(&f.path, l.turns, l.mirror)?));
+        }
+        let img = &cache.as_ref().unwrap().1;
+        if l.is_span() {
+            render::draw_span(canvas, img, *area, l, &l.frame_for(&m.key), bg)?;
+        } else {
+            render::draw(canvas, img, *area, l)?;
+        }
+    }
+    Ok(())
+}
+
 /// Was an einem Monitor geschehen ist
 enum Done {
     Nothing,
@@ -216,6 +258,40 @@ struct Engine {
 impl Engine {
     fn originals_file(&self) -> PathBuf {
         self.store.dir.join("urspruenglich.toml")
+    }
+
+    /// Fertige Bilder je Monitor als PNG in einen Ordner schreiben (Export).
+    fn export(&mut self, j: &Job, dir: &Path) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        let found: Vec<_> = j.profile.layers.iter().zip(salts(&j.profile.layers)).map(|(l, s)| resolve(l, &j.profile, j.skipped, now, s)).collect();
+        let mons = j.profile.arranged(&j.monitors);
+        let mut cache: Decoded = None;
+        let mut done = 0usize;
+        let result = (|| {
+            for m in &j.monitors {
+                let items: Vec<(&Layer, R, &Result<Found, String>)> =
+                    j.profile.layers.iter().zip(&found).filter_map(|(l, f)| geometry::layer_area(l, m, &mons, j.profile.bezel).map(|a| (l, a, f))).collect();
+                if items.is_empty() {
+                    continue;
+                }
+                if let Some(e) = items.iter().find_map(|i| i.2.as_ref().err()) {
+                    return Err(e.clone());
+                }
+                let [r, g, b] = j.profile.background;
+                let mut canvas = RgbaImage::from_pixel(m.w as u32, m.h as u32, Rgba([r, g, b, 255]));
+                paint_layers(&mut canvas, m, &items, &mut cache, j.profile.background)?;
+                if j.zone_lines && let Some(zs) = j.zones.get(&m.key) {
+                    render::zone_lines(&mut canvas, zs, j.zone_color);
+                }
+                let safe: String = m.name.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
+                let name = safe.trim_matches('_');
+                let name = if name.is_empty() { format!("Monitor-{}", done + 1) } else { name.to_string() };
+                write_png(&dir.join(format!("{name}-{}x{}.png", m.w, m.h)), &canvas)?;
+                done += 1;
+            }
+            Ok(done)
+        })();
+        self.out.send(Event::Exported(result));
     }
 
     fn job(&mut self, j: &Job) {
@@ -379,23 +455,14 @@ impl Engine {
             return Err(e.clone());
         }
         let mut hh = DefaultHasher::new();
-        format!("1 {} {}x{} {:?} {items:?}", m.id, m.w, m.h, j.profile.background).hash(&mut hh);
+        format!("1 {} {}x{} {:?} {items:?} {} {:?} {:?}", m.id, m.w, m.h, j.profile.background, j.zone_lines, j.zone_color, j.zones.get(&m.key)).hash(&mut hh);
         let file = self.store.render.join(format!("{:016x}.png", hh.finish()));
         if j.force || !file.exists() {
             let [r, g, b] = j.profile.background;
             let mut canvas = RgbaImage::from_pixel(m.w as u32, m.h as u32, Rgba([r, g, b, 255]));
-            for (l, area, f) in &items {
-                let f = f.as_ref().map_err(|e| e.clone())?;
-                let key = (f.path.clone(), f.mtime, l.turns, l.mirror);
-                if cache.as_ref().is_none_or(|c| c.0 != key) {
-                    *cache = Some((key, render::load(&f.path, l.turns, l.mirror)?));
-                }
-                let img = &cache.as_ref().unwrap().1;
-                if l.is_span() {
-                    render::draw_span(&mut canvas, img, *area, l, &l.frame_for(&m.key), j.profile.background)?;
-                } else {
-                    render::draw(&mut canvas, img, *area, l)?;
-                }
+            paint_layers(&mut canvas, m, &items, cache, j.profile.background)?;
+            if j.zone_lines && let Some(zs) = j.zones.get(&m.key) {
+                render::zone_lines(&mut canvas, zs, j.zone_color);
             }
             let tmp = file.with_extension("tmp");
             write_png(&tmp, &canvas)?;
@@ -407,7 +474,7 @@ impl Engine {
     fn monitor(&mut self, j: &Job, m: &Monitor, items: &[(&Layer, R, &Result<Found, String>)], cache: &mut Decoded) -> Result<Done, String> {
         let mut h = DefaultHasher::new();
         // Alles, was das Ergebnis beeinflusst
-        format!("1 {} {}x{} {:?} {items:?}", m.id, m.w, m.h, j.profile.background).hash(&mut h);
+        format!("1 {} {}x{} {:?} {items:?} {} {:?} {:?}", m.id, m.w, m.h, j.profile.background, j.zone_lines, j.zone_color, j.zones.get(&m.key)).hash(&mut h);
         let file = self.store.render.join(format!("{:016x}.png", h.finish()));
         if !j.force && let Some((_, why)) = self.refused.get(&m.id).filter(|r| r.0 == file && file.exists()) {
             return Err(why.clone());
@@ -439,18 +506,9 @@ impl Engine {
         if j.force || !file.exists() {
             let [r, g, b] = j.profile.background;
             let mut canvas = RgbaImage::from_pixel(m.w as u32, m.h as u32, Rgba([r, g, b, 255]));
-            for (l, area, f) in items {
-                let f = f.as_ref().map_err(|e| e.clone())?;
-                let key = (f.path.clone(), f.mtime, l.turns, l.mirror);
-                if cache.as_ref().is_none_or(|c| c.0 != key) {
-                    *cache = Some((key, render::load(&f.path, l.turns, l.mirror)?));
-                }
-                let img = &cache.as_ref().unwrap().1;
-                if l.is_span() {
-                    render::draw_span(&mut canvas, img, *area, l, &l.frame_for(&m.key), j.profile.background)?;
-                } else {
-                    render::draw(&mut canvas, img, *area, l)?;
-                }
+            paint_layers(&mut canvas, m, items, cache, j.profile.background)?;
+            if j.zone_lines && let Some(zs) = j.zones.get(&m.key) {
+                render::zone_lines(&mut canvas, zs, j.zone_color);
             }
             let tmp = file.with_extension("tmp");
             write_png(&tmp, &canvas)?;
@@ -597,11 +655,20 @@ pub fn engine(out: Out, store: Store) -> Sender<Work> {
         let mut e = Engine { out, store, last: HashMap::new(), originals: HashMap::new(), complained: String::new(), guards: HashMap::new(), refused: HashMap::new(), spanned: None };
         e.originals = std::fs::read_to_string(e.originals_file()).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default();
         while let Ok(first) = rx.recv() {
+            if let Work::Export(j, dir) = &first {
+                let (j, dir) = (j.clone(), dir.clone());
+                e.export(&j, &dir);
+                continue;
+            }
             let (mut next, mut force, mut restore) = (first, false, false);
             loop {
                 match &next {
                     Work::Job(j) => force |= j.force && j.apply,
                     Work::Restore => restore = true,
+                    Work::Export(j, dir) => {
+                        let (j, dir) = (j.clone(), dir.clone());
+                        e.export(&j, &dir);
+                    }
                 }
                 match rx.try_recv() {
                     Ok(n) => next = n,
@@ -621,7 +688,7 @@ pub fn engine(out: Out, store: Store) -> Sender<Work> {
 }
 
 /// (Datei, Drehung, gespiegelt, unscharf)
-pub type ThumbKey = (PathBuf, u8, bool, bool);
+pub type ThumbKey = (PathBuf, u8, bool, bool, Adj);
 
 pub struct Thumb {
     pub img: egui::ColorImage,
@@ -641,7 +708,8 @@ pub fn thumbs(out: Out) -> Sender<ThumbKey> {
                 let load = || {
                     let mtime = mtime(&key.0)?;
                     let img = render::load(&key.0, key.1, key.2)?;
-                    let t = if key.3 { render::blurred(&img) } else { render::thumbnail(&img, 1600) };
+                    let mut t = if key.3 { render::blurred(&img) } else { render::thumbnail(&img, 1600) };
+                    render::adjust(&mut t, &key.4);
                     let c = egui::ColorImage::from_rgba_unmultiplied([t.width() as usize, t.height() as usize], t.as_raw());
                     Ok(Thumb { img: c, size: img.dimensions(), mtime })
                 };

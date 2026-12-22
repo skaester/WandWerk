@@ -10,6 +10,7 @@ pub enum Cmd {
     Profile(String),
     NextProfile,
     NextImage,
+    PrevImage,
     Apply,
     /// Nummern auf den Monitoren einblenden
     Identify,
@@ -75,6 +76,7 @@ fn simple(word: &str) -> Option<Cmd> {
     Some(match word {
         "naechstes-profil" | "nächstes-profil" | "next-profile" => Cmd::NextProfile,
         "naechstes-bild" | "nächstes-bild" | "next-image" => Cmd::NextImage,
+        "vorheriges-bild" | "voriges-bild" | "prev-image" | "previous-image" => Cmd::PrevImage,
         "anwenden" | "apply" => Cmd::Apply,
         "erkennen" | "identifizieren" | "identify" => Cmd::Identify,
         "zeigen" | "show" => Cmd::Show,
@@ -119,6 +121,7 @@ fn encode(c: &Cmd) -> String {
         Cmd::Profile(n) => format!("profile={n}"),
         Cmd::NextProfile => "next-profile".into(),
         Cmd::NextImage => "next-image".into(),
+        Cmd::PrevImage => "prev-image".into(),
         Cmd::Apply => "apply".into(),
         Cmd::Identify => "identify".into(),
     }

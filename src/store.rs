@@ -64,6 +64,15 @@ pub struct LibItem {
     pub used: u64,
 }
 
+/// Ein Eintrag im Tagesplan: zu dieser Uhrzeit das genannte Profil wählen
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct Slot {
+    pub hour: u8,
+    pub min: u8,
+    pub profile: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Settings {
@@ -99,6 +108,12 @@ pub struct Settings {
     pub fav_dir: String,
     /// Erststart-Hilfe schon gesehen
     pub seen_intro: bool,
+    /// Tagesplan: zu festen Uhrzeiten automatisch ein Profil wählen
+    pub schedule: Vec<Slot>,
+    /// FancyZones-Trenner als dünne Linien auf dem Hintergrundbild einblenden
+    pub zone_lines: bool,
+    /// Farbe der FancyZones-Trennlinien
+    pub zone_color: [u8; 3],
 }
 
 impl Default for Settings {
@@ -125,6 +140,9 @@ impl Default for Settings {
             ignored: HashMap::new(),
             fav_dir: String::new(),
             seen_intro: false,
+            schedule: vec![],
+            zone_lines: false,
+            zone_color: [255, 255, 255],
         }
     }
 }

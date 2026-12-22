@@ -4,7 +4,7 @@ use crate::geometry::{self, R};
 use crate::icons::{self, Icon};
 use crate::ipc::Cmd;
 use crate::model::*;
-use crate::store::{LibItem, Settings, Store, ThemeChoice, UpdateMode, file_stem, read_profile};
+use crate::store::{LibItem, Settings, Slot, Store, ThemeChoice, UpdateMode, file_stem, read_profile};
 use crate::style::*;
 use crate::worker::{self, Event, Found, Job, Out, ThumbKey, Work};
 use crate::{desktop, powertoys, render, tray, update};
@@ -155,6 +155,10 @@ pub struct App {
     big_preview: Option<String>,
     /// Erststart-Hilfe anzeigen
     intro: bool,
+    /// Zielordner des letzten PNG-Exports (zum Anzeigen im Explorer)
+    export_dir: Option<PathBuf>,
+    /// Zuletzt geprüfte Minute für den Tagesplan (Stunde, Minute)
+    sched_min: Option<(u8, u8)>,
     moving: Option<Moving>,
     /// Maßstab und Bildschirmposition des Punkts (0, 0) der Anordnung
     view: (f32, Pos2),
@@ -244,6 +248,8 @@ impl App {
             fav_scanned: String::new(),
             big_preview: None,
             intro: !settings.seen_intro,
+            export_dir: None,
+            sched_min: None,
             moving: None,
             view: (1.0, Pos2::ZERO),
             identify: None,
@@ -479,7 +485,7 @@ impl App {
             // Der „Anwenden“-Schalter wird grau: Für diesen Stand wurde ein Anwenden ausgelöst.
             self.applied = Some(self.profile.clone());
         }
-        let _ = self.work.send(Work::Job(Job { profile: self.profile.clone(), monitors: self.monitors.clone(), skipped: self.settings.skipped, apply: apply && fits, force, protect: self.settings.protect && self.policy.is_empty(), override_lock: self.settings.override_lock }));
+        let _ = self.work.send(Work::Job(Job { profile: self.profile.clone(), monitors: self.monitors.clone(), skipped: self.settings.skipped, apply: apply && fits, force, protect: self.settings.protect && self.policy.is_empty(), override_lock: self.settings.override_lock, zones: self.zones.clone(), zone_lines: self.settings.zone_lines, zone_color: self.settings.zone_color }));
     }
 
     fn command(&mut self, c: Cmd) {
@@ -503,6 +509,11 @@ impl App {
             }
             Cmd::NextImage => {
                 self.settings.skipped += 1;
+                self.save_settings();
+                self.send_job(true, false);
+            }
+            Cmd::PrevImage => {
+                self.settings.skipped = self.settings.skipped.saturating_sub(1);
                 self.save_settings();
                 self.send_job(true, false);
             }
@@ -549,6 +560,7 @@ impl App {
                 Event::Cmd(c) if self.monitors.is_empty() && c != Cmd::Show => self.startup.push(c),
                 Event::Cmd(c) => self.command(c),
                 Event::Tick => {
+                    self.check_schedule();
                     if self.pending.is_none() && !self.monitors.is_empty() {
                         self.send_job(self.settings.auto_apply, false);
                     }
@@ -576,6 +588,15 @@ impl App {
                     };
                 }
                 Event::Restored(n) => self.status = (tf!("Ein anderes Programm hatte das Wallpaper geändert – auf {n} Monitor(en) wiederhergestellt", "Another program had changed the wallpaper – restored on {n} monitor(s)"), Some(true)),
+                Event::Exported(r) => match r {
+                    Ok(n) => {
+                        self.status = (tf!("{n} Bild(er) exportiert", "{n} picture(s) exported"), Some(true));
+                        if let Some(d) = self.export_dir.take() {
+                            desktop::reveal(&d.to_string_lossy());
+                        }
+                    }
+                    Err(e) => self.status = (tf!("Export fehlgeschlagen: {e}", "Export failed: {e}"), Some(false)),
+                },
                 Event::Diagnosis(t) => self.diagnosis = t,
                 Event::Manager(m) => self.manager = m,
                 Event::Locked(l) => self.locked = l,
@@ -719,8 +740,8 @@ impl App {
 
     // ---------- Bilder ----------
 
-    fn thumb(&mut self, path: &Path, turns: u8, mirror: bool, blur: bool) -> &Thumb {
-        let key = (path.to_path_buf(), turns, mirror, blur);
+    fn thumb(&mut self, path: &Path, turns: u8, mirror: bool, blur: bool, adj: Adj) -> &Thumb {
+        let key = (path.to_path_buf(), turns, mirror, blur, adj);
         self.thumbs.entry(key.clone()).or_insert_with(|| {
             let _ = self.thumb_tx.send(key);
             Thumb::Loading
@@ -851,6 +872,24 @@ impl App {
                 }
             });
             vsep(ui);
+            // Rückgängig/Wiederholen/Nächstes – links neben „Speichern“, nur Symbole
+            let can_undo = !self.undo.is_empty();
+            let undo = ui.add_enabled_ui(can_undo, |ui| icon_button(ui, Icon::Undo, if can_undo { t!("Rückgängig (Strg + Z)", "Undo (Ctrl + Z)") } else { t!("Nichts rückgängig zu machen", "Nothing to undo") }, 34.0)).inner;
+            if can_undo && undo.clicked() {
+                self.do_undo();
+            }
+            if !self.redo.is_empty() && icon_button(ui, Icon::Redo, t!("Wiederholen (Strg + Y)", "Redo (Ctrl + Y)"), 34.0).clicked() {
+                self.do_redo();
+            }
+            if self.profile.layers.iter().any(|l| l.folder) {
+                if icon_button(ui, Icon::Prev, t!("Vorheriges Bild", "Previous picture"), 34.0).clicked() {
+                    self.command(Cmd::PrevImage);
+                }
+                if icon_button(ui, Icon::Next, t!("Nächstes Bild", "Next picture"), 34.0).clicked() {
+                    self.command(Cmd::NextImage);
+                }
+            }
+            vsep(ui);
             let mut pick = None;
             egui::ComboBox::from_id_salt("profil").selected_text(RichText::new(t!("Profil", "Profile")).weak()).width(80.0).height(400.0).show_ui(ui, |ui| {
                 for p in &self.profiles {
@@ -895,19 +934,6 @@ impl App {
                     self.settings.theme = self.settings.theme.next();
                     apply_theme(ui.ctx(), self.settings.theme);
                 }
-                vsep(ui);
-                // Rückgängig – nur Symbol, grau wenn nichts rückgängig zu machen ist
-                let can_undo = !self.undo.is_empty();
-                let undo = ui.add_enabled_ui(can_undo, |ui| icon_button(ui, Icon::Undo, if can_undo { t!("Rückgängig (Strg + Z)", "Undo (Ctrl + Z)") } else { t!("Nichts rückgängig zu machen", "Nothing to undo") }, 36.0)).inner;
-                if can_undo && undo.clicked() {
-                    self.do_undo();
-                }
-                if !self.redo.is_empty() && icon_button(ui, Icon::Redo, t!("Wiederholen (Strg + Y)", "Redo (Ctrl + Y)"), 36.0).clicked() {
-                    self.do_redo();
-                }
-                if self.profile.layers.iter().any(|l| l.folder) && icon_button(ui, Icon::Next, t!("Nächstes Bild", "Next picture"), 36.0).clicked() {
-                    self.command(Cmd::NextImage);
-                }
             });
         });
     }
@@ -928,6 +954,23 @@ impl App {
                 }
             }
             Err(e) => self.status = (e, Some(false)),
+        }
+    }
+
+    /// Tagesplan: beim Erreichen einer eingetragenen Uhrzeit das Profil wechseln
+    fn check_schedule(&mut self) {
+        let now = desktop::local_hm();
+        if self.sched_min == Some(now) {
+            return;
+        }
+        self.sched_min = Some(now);
+        if let Some(slot) = self.settings.schedule.iter().find(|s| (s.hour, s.min) == now).cloned()
+            && !slot.profile.is_empty()
+            && slot.profile != self.saved.name
+            && self.profiles.iter().any(|p| p.name == slot.profile)
+        {
+            self.open_profile(&slot.profile);
+            self.say(tf!("Tagesplan: Profil „{}“", "Schedule: profile “{}”", slot.profile));
         }
     }
 
@@ -1059,6 +1102,14 @@ impl App {
                 ui.close();
             }
         });
+        if ui.button(t!("Hintergrundbilder als PNG exportieren …", "Export wallpapers as PNG …")).on_hover_text(t!("Die fertigen Bilder je Monitor in einen Ordner speichern", "Save the finished per-monitor pictures into a folder")).clicked() {
+            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                self.export_dir = Some(dir.clone());
+                let _ = self.work.send(Work::Export(Job { profile: self.profile.clone(), monitors: self.monitors.clone(), skipped: self.settings.skipped, apply: false, force: false, protect: false, override_lock: false, zones: self.zones.clone(), zone_lines: self.settings.zone_lines, zone_color: self.settings.zone_color }, dir));
+                self.say(t!("Exportiere …", "Exporting …"));
+            }
+            ui.close();
+        }
         ui.separator();
         self.restart_button(ui);
         if ui.button(t!("Ursprüngliche Hintergrundbilder zurückholen", "Restore the original wallpapers")).clicked() {
@@ -1141,7 +1192,7 @@ impl App {
                         let hot = resp.hovered() || resp.dragged();
                         ui.painter().rect(r, 8.0, surface(ui), Stroke::new(1.0, if hot { accent(ui) } else { v.widgets.noninteractive.bg_stroke.color }), StrokeKind::Inside);
                         let pic = Rect::from_min_max(r.min + vec2(5.0, 5.0), pos2(r.right() - 5.0, r.bottom() - 24.0));
-                        if let Thumb::Ready { tex, size, .. } = self.thumb(p, 0, false, false) {
+                        if let Thumb::Ready { tex, size, .. } = self.thumb(p, 0, false, false, Adj::default()) {
                             paint_layer(&ui.painter().with_clip_rect(pic.intersect(ui.clip_rect())), tex, (size.0 as f64, size.1 as f64), to_r(pic), 1.0, &Layer::default(), pic, Color32::WHITE);
                         } else {
                             ui.put(Rect::from_center_size(pic.center(), Vec2::splat(20.0)), egui::Spinner::new());
@@ -1193,7 +1244,7 @@ impl App {
                 } else {
                     let pic = Rect::from_min_max(r.min + vec2(5.0, 5.0), pos2(r.right() - 5.0, r.bottom() - 24.0));
                     let p = PathBuf::from(&it.path);
-                    match self.thumb(&p, 0, false, false) {
+                    match self.thumb(&p, 0, false, false, Adj::default()) {
                         Thumb::Ready { tex, size, .. } => {
                             missing = false;
                             let l = Layer::default();
@@ -1482,7 +1533,7 @@ impl App {
             _ => PathBuf::from(&l.path),
         };
         let clip = self.canvas_rect;
-        if let Thumb::Ready { tex, size, .. } = self.thumb(&path, l.turns, l.mirror, false) {
+        if let Thumb::Ready { tex, size, .. } = self.thumb(&path, l.turns, l.mirror, false, l.adj) {
             let at = Rect::from_min_size(zero + vec2(m.x as f32, m.y as f32) * k, Vec2::ZERO);
             paint_layer(&ui.painter().with_clip_rect(clip), tex, (size.0 as f64, size.1 as f64), a, k, &l, at, Color32::from_white_alpha(70));
         }
@@ -1649,34 +1700,41 @@ impl App {
                 a
             };
             let clip = to_rect(a, screen, scale).intersect(screen);
-            let found = match self.found.get(*i) {
-                Some(Ok(f)) if l.folder => Some(f.path.clone()),
-                Some(Err(e)) => {
-                    let e = e.clone();
-                    note(ui, clip, &e, err_color(true));
-                    continue;
+            if l.fill {
+                // Farbfläche statt Foto
+                let r = to_rect(af, screen, scale).intersect(screen);
+                paint_fill_preview(&p.with_clip_rect(clip), r, l.frame_a, l.frame_b, l.frame_grad, l.frame_vert);
+                geo.push((*i, af, af));
+            } else {
+                let found = match self.found.get(*i) {
+                    Some(Ok(f)) if l.folder => Some(f.path.clone()),
+                    Some(Err(e)) => {
+                        let e = e.clone();
+                        note(ui, clip, &e, err_color(true));
+                        continue;
+                    }
+                    _ if l.folder => None,
+                    _ => Some(PathBuf::from(&l.path)),
+                };
+                let Some(path) = found else { continue };
+                if l.backdrop()
+                    && let Thumb::Ready { tex, size, .. } = self.thumb(&path, l.turns, l.mirror, true, l.adj)
+                {
+                    paint_layer(&p.with_clip_rect(clip), tex, (size.0 as f64, size.1 as f64), af, scale, &render::behind(l), screen, Color32::from_gray(l.light()));
                 }
-                _ if l.folder => None,
-                _ => Some(PathBuf::from(&l.path)),
-            };
-            let Some(path) = found else { continue };
-            if l.backdrop()
-                && let Thumb::Ready { tex, size, .. } = self.thumb(&path, l.turns, l.mirror, true)
-            {
-                paint_layer(&p.with_clip_rect(clip), tex, (size.0 as f64, size.1 as f64), af, scale, &render::behind(l), screen, Color32::from_gray(l.light()));
-            }
-            match self.thumb(&path, l.turns, l.mirror, false) {
-                Thumb::Ready { tex, size, .. } => {
-                    let img = (size.0 as f64, size.1 as f64);
-                    geo.push((*i, geometry::place(img, af, l), af));
-                    paint_layer(&p.with_clip_rect(clip), tex, img, af, scale, l, screen, Color32::from_gray(l.light()));
-                }
-                Thumb::Loading => {
-                    ui.put(Rect::from_center_size(clip.center(), Vec2::splat(26.0)), egui::Spinner::new());
-                }
-                Thumb::Failed(e) => {
-                    let e = e.clone();
-                    note(ui, clip, &e, err_color(true));
+                match self.thumb(&path, l.turns, l.mirror, false, l.adj) {
+                    Thumb::Ready { tex, size, .. } => {
+                        let img = (size.0 as f64, size.1 as f64);
+                        geo.push((*i, geometry::place(img, af, l), af));
+                        paint_layer(&p.with_clip_rect(clip), tex, img, af, scale, l, screen, Color32::from_gray(l.light()));
+                    }
+                    Thumb::Loading => {
+                        ui.put(Rect::from_center_size(clip.center(), Vec2::splat(26.0)), egui::Spinner::new());
+                    }
+                    Thumb::Failed(e) => {
+                        let e = e.clone();
+                        note(ui, clip, &e, err_color(true));
+                    }
                 }
             }
             if span {
@@ -1686,6 +1744,17 @@ impl App {
                 }
             } else if l.frame > 0 {
                 paint_frame_preview(&p.with_clip_rect(clip), to_rect(a, screen, scale), to_rect(af, screen, scale), l.frame_a, l.frame_b, l.frame_grad, l.frame_vert, l.frame_round as f32 * scale, l.frame_shadow as f32 * scale);
+            }
+        }
+        if self.settings.zone_lines
+            && let Some(zs) = self.zones.get(&m.key)
+        {
+            let c = self.settings.zone_color;
+            let col = Color32::from_rgb(c[0], c[1], c[2]);
+            let tw = (scale * m.w as f32 / 500.0).clamp(1.0, 4.0);
+            for z in zs {
+                let r = Rect::from_min_size(screen.min + vec2(z[0] * screen.width(), z[1] * screen.height()), vec2(z[2] * screen.width(), z[3] * screen.height()));
+                p.rect_stroke(r, 0.0, Stroke::new(tw, col), StrokeKind::Inside);
             }
         }
         if empty_hint && layers.is_empty() {
@@ -1822,7 +1891,24 @@ impl App {
             self.pick(false, target.clone());
         }
         if ui.button(t!("Ordner als Diashow wählen …", "Choose folder as slideshow …")).clicked() {
-            self.pick(true, target);
+            self.pick(true, target.clone());
+        }
+        if ui.button(t!("Farbfläche …", "Color area …")).on_hover_text(t!("Eine Farbe oder einen Verlauf statt eines Fotos zeigen", "Show a color or gradient instead of a photo")).clicked() {
+            if let Some(t) = target {
+                self.add_fill(t);
+            }
+            ui.close();
+        }
+        if ui.button(t!("Collage aus Bildern …", "Collage from pictures …")).on_hover_text(t!("Mehrere Bilder als Raster auf diesem Monitor", "Several pictures as a grid on this monitor")).clicked() {
+            let paths = rfd::FileDialog::new().add_filter(t!("Bilder", "Pictures"), render::EXTENSIONS).pick_files().unwrap_or_default();
+            let v = self.usable(paths);
+            let imgs: Vec<PathBuf> = v.into_iter().filter(|(_, f)| !f).map(|(p, _)| p).collect();
+            if imgs.len() >= 2 {
+                self.collage(key, imgs);
+            } else {
+                self.say(t!("Mindestens zwei Bilder für eine Collage wählen", "Pick at least two pictures for a collage"));
+            }
+            ui.close();
         }
         if ui.button(t!("In Echtgröße ansehen", "View at real size")).on_hover_text(t!("Zeigt diesen Monitor groß, wie das Bild wirklich aussieht", "Shows this monitor large, how the picture really looks")).clicked() {
             self.big_preview = Some(key.to_string());
@@ -1854,6 +1940,50 @@ impl App {
         }
     }
 
+    /// Mehrere Bilder als Raster-Collage auf einen Monitor legen.
+    fn collage(&mut self, key: &str, paths: Vec<PathBuf>) {
+        if paths.len() < 2 {
+            return;
+        }
+        for p in paths.iter().rev() {
+            self.remember(p, false);
+        }
+        // Vorhandene Einzelbilder/Teilbereiche dieses Monitors entfernen
+        self.profile.layers.retain(|o| o.is_span() || o.monitor != key);
+        let n = paths.len();
+        let cols = (n as f32).sqrt().ceil() as usize;
+        let rows = n.div_ceil(cols);
+        let mut first = None;
+        for (idx, p) in paths.iter().enumerate() {
+            let r = idx / cols;
+            let c = idx % cols;
+            // Letzte Reihe auf die volle Breite strecken, damit keine Lücken bleiben
+            let in_row = if r == rows - 1 { n - cols * (rows - 1) } else { cols };
+            let (cw, ch) = (1.0 / in_row as f32, 1.0 / rows as f32);
+            let area = [c as f32 * cw, r as f32 * ch, cw, ch];
+            let k = self.profile.place(Layer { monitor: key.to_string(), area, path: p.display().to_string(), ..Default::default() });
+            first.get_or_insert(k);
+        }
+        if let Some(k) = first {
+            self.sel = Sel::Layer(k);
+            self.tab_profile = false;
+        }
+        self.found.clear();
+    }
+
+    /// Farbfläche (Vollton/Verlauf) auf einen Monitor oder über alle legen.
+    fn add_fill(&mut self, target: Drop) {
+        let col = [40, 70, 120];
+        let l = match target {
+            Drop::Span => Layer { monitor: String::new(), members: vec![], fill: true, frame_a: col, frame_b: [10, 20, 40], area: FULL, ..Default::default() },
+            Drop::Area(k, area) => Layer { monitor: k, fill: true, frame_a: col, frame_b: [10, 20, 40], area, ..Default::default() },
+        };
+        let n = self.profile.place(l);
+        self.sel = Sel::Layer(n);
+        self.tab_profile = false;
+        self.found.clear();
+    }
+
     fn make_span(&mut self, i: usize) {
         let l = self.profile.layers.remove(i);
         let n = self.profile.place(Layer { monitor: String::new(), area: FULL, align: [0.0; 2], ..l });
@@ -1883,6 +2013,25 @@ impl App {
 
     fn outline_selection(&self, ui: &Ui, mons: &[Monitor]) {
         let st = Stroke::new(2.5, accent(ui));
+        // Beim Pro-Monitor-Rahmen nur den gewählten Monitor hervorheben, die übrigen abblenden
+        if let (Some(fk), Sel::Layer(i)) = (&self.frame_mon, &self.sel)
+            && let Some(l) = self.profile.layers.get(*i)
+            && l.is_span()
+            && l.covers(fk)
+            && (l.frame > 0 || !l.mon_frames.is_empty())
+        {
+            for (k, r) in &self.canvas {
+                if !l.covers(k) {
+                    continue;
+                }
+                if k == fk {
+                    ui.painter().rect_stroke(r.expand(2.0), 4.0, Stroke::new(3.0, accent(ui)), StrokeKind::Middle);
+                } else {
+                    ui.painter().rect_filled(*r, 2.0, Color32::from_black_alpha(120));
+                }
+            }
+            return;
+        }
         for (m, (k, r)) in self.profile.setup.iter().zip(&self.canvas) {
             let hit = match &self.sel {
                 Sel::Monitor(s) if s == k => Some(r.expand(2.0)),
@@ -2131,6 +2280,16 @@ impl App {
             } else {
                 t!("Ohne eigenen Takt gilt die Wechselzeit aus dem Reiter „Profil“.", "Without an own interval the time from the “Profile” tab applies.")
             });
+            // Diashow anhalten: nur das aktuelle Bild behalten (ein Monitor fest, der Rest wechselt weiter)
+            if let Some(Ok(f)) = self.found.get(i).cloned()
+                && ui.button(t!("Dieses Bild behalten", "Keep this picture")).on_hover_text(t!("Diashow anhalten – nur dieses Bild bleibt auf diesem Monitor", "Stop the slideshow – only this picture stays on this monitor")).clicked()
+            {
+                self.profile.layers[i].path = f.path.display().to_string();
+                self.profile.layers[i].folder = false;
+                self.profile.layers[i].extra.clear();
+                self.profile.layers[i].interval = 0;
+                self.found.clear();
+            }
         }
         // Ebene nach möglichen Änderungen oben neu einlesen, damit sie nicht überschrieben werden
         let l = self.profile.layers.get(i).cloned().unwrap_or(l);
@@ -2161,6 +2320,26 @@ impl App {
             return;
         }
         let mut l = l;
+        if l.fill {
+            group(ui, t!("Farbe", "Color"), |ui| {
+                ui.horizontal(|ui| {
+                    ui.color_edit_button_srgb(&mut l.frame_a);
+                    ui.checkbox(&mut l.frame_grad, t!("Farbverlauf", "Gradient"));
+                    if l.frame_grad {
+                        ui.color_edit_button_srgb(&mut l.frame_b);
+                    }
+                });
+                if l.frame_grad {
+                    ui.horizontal(|ui| {
+                        ui.label(t!("Richtung", "Direction"));
+                        ui.selectable_value(&mut l.frame_vert, false, t!("waagerecht", "horizontal"));
+                        ui.selectable_value(&mut l.frame_vert, true, t!("senkrecht", "vertical"));
+                    });
+                }
+                hint(ui, t!("Farbfläche statt Foto – füllt den ganzen Bereich.", "A color area instead of a photo – fills the whole area."));
+            });
+        }
+        if !l.fill {
         group(ui, t!("Anpassung", "Fit"), |ui| {
             combo(ui, "", &mut l.fit, &Fit::ALL, Fit::label);
             let mut z = l.zoom * 100.0;
@@ -2290,6 +2469,39 @@ impl App {
                 }
             }
         });
+        group(ui, t!("Bildanpassungen", "Adjustments"), |ui| {
+            let mut a = l.adj;
+            let mut v = a.bright as f32;
+            slider(ui, t!("Helligkeit", "Brightness"), &mut v, -100.0..=100.0, 0.0, false);
+            a.bright = v.round() as i16;
+            let mut v = a.contrast as f32;
+            slider(ui, t!("Kontrast", "Contrast"), &mut v, -100.0..=100.0, 0.0, false);
+            a.contrast = v.round() as i16;
+            let mut v = a.saturate as f32;
+            slider(ui, t!("Sättigung", "Saturation"), &mut v, -100.0..=100.0, 0.0, false);
+            a.saturate = v.round() as i16;
+            let mut v = a.vignette as f32;
+            slider(ui, t!("Vignette", "Vignette"), &mut v, 0.0..=100.0, 0.0, false);
+            a.vignette = v.round() as u8;
+            ui.horizontal(|ui| {
+                ui.label(t!("Tönung", "Tint"));
+                ui.color_edit_button_srgb(&mut a.tint);
+                let mut v = a.tint_amt as f32;
+                ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(40.0);
+                modern_slider(ui, &mut v, 0.0..=100.0, false);
+                ui.add_sized([44.0, 24.0], egui::DragValue::new(&mut v).range(0.0..=100.0).speed(0.5).fixed_decimals(0).suffix(" %"));
+                a.tint_amt = v.round() as u8;
+            });
+            ui.horizontal(|ui| {
+                if ui.button(t!("Graustufen", "Grayscale")).clicked() {
+                    a.saturate = -100;
+                }
+                if !a.is_id() && ui.button(t!("Alles zurück", "Reset all")).clicked() {
+                    a = Adj::default();
+                }
+            });
+            l.adj = a;
+        });
         group(ui, t!("Position", "Position"), |ui| {
             for (n, name) in [t!("Waagerecht", "Horizontal"), t!("Senkrecht", "Vertical")].into_iter().enumerate() {
                 let mut p = (l.align[n] + 1.0) * 50.0;
@@ -2305,6 +2517,7 @@ impl App {
                 ui.vertical(|ui| hint(ui, t!("Oder im Monitor mit der Maus ziehen; Pfeiltasten verschieben fein.", "Or drag inside the monitor; arrow keys move in small steps.")));
             });
         });
+        }
         if l.is_span() && self.profile.setup.len() > 1 {
             group(ui, t!("Beteiligte Monitore", "Included monitors"), |ui| {
                 let all: Vec<String> = self.profile.setup.iter().map(|m| m.key.clone()).collect();
@@ -2816,6 +3029,7 @@ impl App {
     }
 
     fn page_general(&mut self, ui: &mut Ui) {
+        let profile_names: Vec<String> = self.profiles.iter().map(|p| p.name.clone()).collect();
         let s = &mut self.settings;
         group(ui, "Start", |ui| {
             let mut a = self.autostart;
@@ -2857,6 +3071,45 @@ impl App {
             } else {
                 ui.label(RichText::new(&s.fav_dir).weak().small());
             }
+        });
+        group(ui, t!("Tagesplan", "Daily schedule"), |ui| {
+            hint(ui, t!("Zu diesen Uhrzeiten wählt WandWerk automatisch das genannte Profil.", "At these times WandWerk automatically selects the named profile."));
+            let hm = |n: f64, _: std::ops::RangeInclusive<usize>| format!("{:02}", n as u32);
+            let mut rm = None;
+            for (idx, slot) in s.schedule.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    if icon_button(ui, Icon::Reset, t!("Entfernen", "Remove"), 24.0).clicked() {
+                        rm = Some(idx);
+                    }
+                    ui.add(egui::DragValue::new(&mut slot.hour).range(0..=23).speed(0.05).custom_formatter(hm));
+                    ui.label(":");
+                    ui.add(egui::DragValue::new(&mut slot.min).range(0..=59).speed(0.05).custom_formatter(hm));
+                    ui.add_space(8.0);
+                    egui::ComboBox::from_id_salt(("slot", idx))
+                        .selected_text(if slot.profile.is_empty() { t!("Profil wählen", "Choose profile").to_string() } else { slot.profile.clone() })
+                        .show_ui(ui, |ui| {
+                            for n in &profile_names {
+                                ui.selectable_value(&mut slot.profile, n.clone(), n);
+                            }
+                        });
+                });
+            }
+            if let Some(i) = rm {
+                s.schedule.remove(i);
+            }
+            if ui.button(t!("Uhrzeit hinzufügen …", "Add a time …")).clicked() {
+                s.schedule.push(Slot { hour: 8, min: 0, profile: profile_names.first().cloned().unwrap_or_default() });
+            }
+        });
+        group(ui, t!("FancyZones-Trenner", "FancyZones separators"), |ui| {
+            ui.checkbox(&mut s.zone_lines, t!("Zonen-Trenner als dünne Linien auf dem Bild einblenden", "Show zone separators as thin lines on the picture"));
+            if s.zone_lines {
+                ui.horizontal(|ui| {
+                    ui.label(t!("Farbe", "Color"));
+                    ui.color_edit_button_srgb(&mut s.zone_color);
+                });
+            }
+            hint(ui, t!("Zeichnet die Grenzen deiner PowerToys-FancyZones als feine Linien auf das Hintergrundbild.", "Draws the borders of your PowerToys FancyZones as fine lines onto the wallpaper."));
         });
         if !self.settings.ignored.is_empty() {
             group(ui, t!("Ausgeblendete Monitore", "Hidden monitors"), |ui| {
@@ -3297,6 +3550,24 @@ fn to_rect(a: R, screen: Rect, k: f32) -> Rect {
 
 /// Rahmenring in der Vorschau zeichnen (vier Balken zwischen `outer` und `inner`).
 /// `round_px`/`shadow_px` bereits in Vorschau-Pixeln (Eckenradius, Innenschatten).
+#[allow(clippy::too_many_arguments)]
+/// Farbfläche (Vollton oder Verlauf) in der Vorschau zeichnen.
+fn paint_fill_preview(p: &egui::Painter, r: Rect, a: [u8; 3], b: [u8; 3], grad: bool, vert: bool) {
+    let ca = Color32::from_rgb(a[0], a[1], a[2]);
+    if !grad {
+        p.rect_filled(r, 0.0, ca);
+        return;
+    }
+    let cb = Color32::from_rgb(b[0], b[1], b[2]);
+    let (tl, tr, br, bl) = if vert { (ca, ca, cb, cb) } else { (ca, cb, cb, ca) };
+    let mut m = egui::Mesh::default();
+    for (pos, col) in [(r.left_top(), tl), (r.right_top(), tr), (r.right_bottom(), br), (r.left_bottom(), bl)] {
+        m.vertices.push(egui::epaint::Vertex { pos, uv: egui::epaint::WHITE_UV, color: col });
+    }
+    m.indices.extend([0, 1, 2, 0, 2, 3]);
+    p.add(m);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_frame_preview(p: &egui::Painter, outer: Rect, inner: Rect, a: [u8; 3], b: [u8; 3], grad: bool, vert: bool, round_px: f32, shadow_px: f32) {
     let inner = inner.intersect(outer);

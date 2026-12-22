@@ -137,13 +137,41 @@ pub struct Layer {
     pub frame_shadow: u32,
     /// Nur Gesamtbild: eigener Rahmen je Monitor (ohne Eintrag gilt der Rahmen oben)
     pub mon_frames: Vec<MonFrame>,
+    /// Bildanpassungen (Helligkeit, Kontrast, Sättigung, Tönung, Vignette)
+    pub adj: Adj,
+    /// Farbfläche statt Foto (Vollton oder Verlauf, über die Rahmenfarben) – `path` wird ignoriert
+    pub fill: bool,
     /// Bereich auf dem Monitor (x, y, w, h als Anteil), z. B. eine FancyZones-Zone
     pub area: [f32; 4],
 }
 
+/// Bildanpassungen – gemeinsam für Vorschau und fertiges Bild.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[serde(default)]
+pub struct Adj {
+    /// Helligkeit −100 … 100
+    pub bright: i16,
+    /// Kontrast −100 … 100
+    pub contrast: i16,
+    /// Sättigung −100 (Graustufen) … 100
+    pub saturate: i16,
+    /// Tönungsfarbe
+    pub tint: [u8; 3],
+    /// Stärke der Tönung 0 … 100
+    pub tint_amt: u8,
+    /// Vignette (dunkle Ecken) 0 … 100
+    pub vignette: u8,
+}
+
+impl Adj {
+    pub fn is_id(&self) -> bool {
+        self.bright == 0 && self.contrast == 0 && self.saturate == 0 && self.tint_amt == 0 && self.vignette == 0
+    }
+}
+
 impl Default for Layer {
     fn default() -> Self {
-        Layer { monitor: String::new(), members: vec![], path: String::new(), folder: false, extra: vec![], interval: 0, fit: Fit::Cover, zoom: 1.0, align: [0.0; 2], turns: 0, mirror: false, blur: false, dim: 0.0, frame: 0, frame_a: [255, 255, 255], frame_b: [0, 0, 0], frame_grad: false, frame_vert: false, frame_round: 0, frame_shadow: 0, mon_frames: vec![], area: FULL }
+        Layer { monitor: String::new(), members: vec![], path: String::new(), folder: false, extra: vec![], interval: 0, fit: Fit::Cover, zoom: 1.0, align: [0.0; 2], turns: 0, mirror: false, blur: false, dim: 0.0, frame: 0, frame_a: [255, 255, 255], frame_b: [0, 0, 0], frame_grad: false, frame_vert: false, frame_round: 0, frame_shadow: 0, mon_frames: vec![], adj: Adj::default(), fill: false, area: FULL }
     }
 }
 
@@ -179,6 +207,9 @@ impl Layer {
         if self.is_span() { 0 } else if self.is_full() { 1 } else { 2 }
     }
     pub fn file_name(&self) -> String {
+        if self.fill {
+            return tf!("Farbfläche", "Color area");
+        }
         self.path.rsplit(['\\', '/']).next().unwrap_or(&self.path).to_string()
     }
 }

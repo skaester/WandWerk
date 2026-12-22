@@ -1,7 +1,7 @@
 //! Fertiges Hintergrundbild je Monitor in dessen exakter Auflösung berechnen.
 
 use crate::geometry::{self, R};
-use crate::model::{Fit, Layer, MonFrame};
+use crate::model::{Adj, Fit, Layer, MonFrame};
 use fast_image_resize as fir;
 use image::{DynamicImage, ImageDecoder, ImageReader, Rgba, RgbaImage};
 use std::path::Path;
@@ -75,7 +75,20 @@ pub fn draw(canvas: &mut RgbaImage, img: &RgbaImage, area: R, l: &Layer) -> Resu
     // Rahmen: den Bildbereich nach innen verkleinern, das Bild zuerst, dann den Rahmen darüber.
     let f = (mf.frame as f64).min(area.w / 2.0 - 1.0).min(area.h / 2.0 - 1.0).max(0.0);
     let inner = if f > 0.0 { R::new(area.x + f, area.y + f, area.w - 2.0 * f, area.h - 2.0 * f) } else { area };
-    draw_inner(canvas, img, inner, l)?;
+    if l.fill {
+        paint_fill(canvas, inner, l.frame_a, l.frame_b, l.frame_grad, l.frame_vert);
+    } else {
+        let adjusted;
+        let src = if l.adj.is_id() {
+            img
+        } else {
+            let mut c = img.clone();
+            adjust(&mut c, &l.adj);
+            adjusted = c;
+            &adjusted
+        };
+        draw_inner(canvas, src, inner, l)?;
+    }
     if mf.frame > 0 {
         if mf.round == 0 && mf.shadow == 0 {
             paint_ring(canvas, area, inner, mf.frame_a, mf.frame_b, mf.frame_grad, mf.frame_vert);
@@ -86,10 +99,63 @@ pub fn draw(canvas: &mut RgbaImage, img: &RgbaImage, area: R, l: &Layer) -> Resu
     Ok(())
 }
 
+/// Dünne Trennlinien der FancyZones (x, y, w, h als Anteil) auf das fertige Bild zeichnen.
+pub fn zone_lines(canvas: &mut RgbaImage, zones: &[[f32; 4]], color: [u8; 3]) {
+    let (w, h) = (canvas.width() as f64, canvas.height() as f64);
+    let t = (w.min(h) / 500.0).round().max(2.0) as i64;
+    let col = Rgba([color[0], color[1], color[2], 255]);
+    let mut bar = |x0: i64, y0: i64, x1: i64, y1: i64| {
+        for y in y0.max(0)..y1.min(canvas.height() as i64) {
+            for x in x0.max(0)..x1.min(canvas.width() as i64) {
+                canvas.put_pixel(x as u32, y as u32, col);
+            }
+        }
+    };
+    for z in zones {
+        let x0 = (z[0] as f64 * w).round() as i64;
+        let y0 = (z[1] as f64 * h).round() as i64;
+        let x1 = ((z[0] + z[2]) as f64 * w).round() as i64;
+        let y1 = ((z[1] + z[3]) as f64 * h).round() as i64;
+        bar(x0, y0, x1, y0 + t); // oben
+        bar(x0, y1 - t, x1, y1); // unten
+        bar(x0, y0, x0 + t, y1); // links
+        bar(x1 - t, y0, x1, y1); // rechts
+    }
+}
+
+/// Bereich mit einer Farbe oder einem Verlauf füllen (Farbfläche).
+pub fn paint_fill(canvas: &mut RgbaImage, area: R, a: [u8; 3], b: [u8; 3], grad: bool, vert: bool) {
+    let (cw, ch) = (canvas.width() as i64, canvas.height() as i64);
+    let x0 = (area.x.floor() as i64).max(0);
+    let y0 = (area.y.floor() as i64).max(0);
+    let x1 = ((area.x + area.w).ceil() as i64).min(cw);
+    let y1 = ((area.y + area.h).ceil() as i64).min(ch);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let c = frame_color(a, b, grad, vert, x as f64 + 0.5, y as f64 + 0.5, area);
+            canvas.put_pixel(x as u32, y as u32, c);
+        }
+    }
+}
+
 /// Gesamtbild (über mehrere Monitore) auf einen Monitor zeichnen: das Bild läuft
 /// durchgehend weiter, der Rahmen liegt aber um **diesen** Monitor – je Monitor eigen.
 pub fn draw_span(canvas: &mut RgbaImage, img: &RgbaImage, area: R, l: &Layer, mf: &MonFrame, bg: [u8; 3]) -> Result<(), String> {
-    draw_inner(canvas, img, area, l)?;
+    if l.fill {
+        let whole = R::new(0.0, 0.0, canvas.width() as f64, canvas.height() as f64);
+        paint_fill(canvas, whole, l.frame_a, l.frame_b, l.frame_grad, l.frame_vert);
+    } else {
+        let adjusted;
+        let src = if l.adj.is_id() {
+            img
+        } else {
+            let mut c = img.clone();
+            adjust(&mut c, &l.adj);
+            adjusted = c;
+            &adjusted
+        };
+        draw_inner(canvas, src, area, l)?;
+    }
     if mf.frame > 0 {
         let (cw, ch) = (canvas.width() as f64, canvas.height() as f64);
         let f = (mf.frame as f64).min(cw / 2.0 - 1.0).min(ch / 2.0 - 1.0).max(0.0);
@@ -253,6 +319,55 @@ fn paint_frame_round(canvas: &mut RgbaImage, outer: R, inner: R, mf: &MonFrame, 
     }
 }
 
+/// Bildanpassungen anwenden: Helligkeit, Kontrast, Sättigung/Graustufen, Tönung, Vignette.
+pub fn adjust(img: &mut RgbaImage, a: &Adj) {
+    if a.is_id() {
+        return;
+    }
+    let (w, h) = (img.width() as f32, img.height() as f32);
+    let bright = a.bright as f32 / 100.0; // −1 … 1
+    let cf = {
+        let c = (a.contrast as f32 / 100.0).clamp(-0.95, 0.95);
+        (1.0 + c) / (1.0 - c)
+    };
+    let sat = (a.saturate as f32 / 100.0 + 1.0).clamp(0.0, 2.0); // 0 = Graustufen
+    let (tr, tg, tb) = (a.tint[0] as f32 / 255.0, a.tint[1] as f32 / 255.0, a.tint[2] as f32 / 255.0);
+    let ta = a.tint_amt as f32 / 100.0;
+    let vig = a.vignette as f32 / 100.0;
+    let (cx, cy) = (w / 2.0, h / 2.0);
+    let maxd = (cx * cx + cy * cy).sqrt().max(1.0);
+    for (x, y, p) in img.enumerate_pixels_mut() {
+        let mut c = [p.0[0] as f32 / 255.0, p.0[1] as f32 / 255.0, p.0[2] as f32 / 255.0];
+        for v in &mut c {
+            *v = (*v + bright).clamp(0.0, 1.0); // Helligkeit
+            *v = ((*v - 0.5) * cf + 0.5).clamp(0.0, 1.0); // Kontrast
+        }
+        if sat != 1.0 {
+            let lum = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+            for v in &mut c {
+                *v = (lum + (*v - lum) * sat).clamp(0.0, 1.0);
+            }
+        }
+        if ta > 0.0 {
+            // Tönung: Kanäle Richtung Tönungsfarbe multiplizieren (erhält Struktur)
+            c[0] *= 1.0 - ta + tr * ta;
+            c[1] *= 1.0 - ta + tg * ta;
+            c[2] *= 1.0 - ta + tb * ta;
+        }
+        if vig > 0.0 {
+            let (dx, dy) = (x as f32 - cx, y as f32 - cy);
+            let d = (dx * dx + dy * dy).sqrt() / maxd;
+            let k = 1.0 - vig * ((d - 0.45) / 0.55).clamp(0.0, 1.0).powi(2);
+            for v in &mut c {
+                *v *= k;
+            }
+        }
+        for (d, v) in p.0.iter_mut().zip(c) {
+            *d = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+}
+
 /// Kleine, stark weichgezeichnete Fassung zum Hochskalieren
 pub fn blurred(img: &RgbaImage) -> RgbaImage {
     image::imageops::blur(&thumbnail(img, 96), 3.0)
@@ -279,6 +394,34 @@ mod tests {
     const RED: Rgba<u8> = Rgba([255, 0, 0, 255]);
     const BLUE: Rgba<u8> = Rgba([0, 0, 255, 255]);
     const BLACK: Rgba<u8> = Rgba([0, 0, 0, 255]);
+
+    #[test]
+    fn grayscale_removes_color() {
+        let mut img = two();
+        adjust(&mut img, &Adj { saturate: -100, ..Default::default() });
+        let p = img.get_pixel(10, 10).0;
+        // Graustufen: alle Kanäle gleich
+        assert_eq!(p[0], p[1]);
+        assert_eq!(p[1], p[2]);
+    }
+
+    #[test]
+    fn color_fill_paints_area() {
+        let l = Layer { fill: true, frame_a: [10, 200, 30], monitor: "x".into(), ..Default::default() };
+        let mut c = canvas(60, 40);
+        draw(&mut c, &RgbaImage::new(1, 1), R::new(0.0, 0.0, 60.0, 40.0), &l).unwrap();
+        assert_eq!(c.get_pixel(30, 20).0, [10, 200, 30, 255]);
+    }
+
+    #[test]
+    fn zone_lines_mark_borders() {
+        let mut c = canvas(100, 100);
+        zone_lines(&mut c, &[[0.0, 0.0, 0.5, 1.0]], [255, 255, 0]);
+        // Rechte Kante der Zone bei x≈50 bekommt eine Linie
+        assert_eq!(c.get_pixel(49, 50).0, [255, 255, 0, 255]);
+        // Mitte der Zone bleibt unberührt (Hintergrund)
+        assert_eq!(c.get_pixel(25, 50).0, [0, 0, 0, 255]);
+    }
 
     #[test]
     fn span_splits_across_monitors() {

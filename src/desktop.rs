@@ -559,6 +559,13 @@ mod win {
         Some((i as u8).saturating_add(1))
     }
 
+    /// Aktuelle Ortszeit (Stunde, Minute) für den Tagesplan
+    pub fn local_hm() -> (u8, u8) {
+        use windows::Win32::System::SystemInformation::GetLocalTime;
+        let st = unsafe { GetLocalTime() };
+        (st.wHour as u8, st.wMinute as u8)
+    }
+
     const ADVANCED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
     const POLICY: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
 
@@ -888,6 +895,17 @@ mod sim {
     /// Datei `desktop`: Nummer des aktuellen virtuellen Desktops (1-basiert)
     pub fn virtual_desktop_index() -> Option<u8> {
         std::fs::read_to_string(home().join("desktop")).ok()?.trim().parse().ok()
+    }
+    /// Datei `uhrzeit` (HH:MM) für Tests, sonst Systemzeit (UTC in der Simulation)
+    pub fn local_hm() -> (u8, u8) {
+        if let Ok(t) = std::fs::read_to_string(home().join("uhrzeit")) {
+            let mut it = t.trim().split(':');
+            if let (Some(Ok(h)), Some(Ok(m))) = (it.next().map(str::parse::<u8>), it.next().map(str::parse::<u8>)) {
+                return (h, m);
+            }
+        }
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        (((secs / 3600) % 24) as u8, ((secs / 60) % 60) as u8)
     }
     pub fn autostart() -> bool {
         false

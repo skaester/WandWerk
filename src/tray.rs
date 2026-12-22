@@ -46,6 +46,7 @@ pub fn create(out: &Out) -> Result<Tray, String> {
         &item("open", t!("WandWerk öffnen", "Open WandWerk")),
         &PredefinedMenuItem::separator(),
         &profiles,
+        &item("prev", t!("Vorheriges Bild", "Previous picture")),
         &item("next", t!("Nächstes Bild", "Next picture")),
         &item("apply", t!("Neu anwenden", "Apply again")),
         &item("identify", t!("Monitore identifizieren", "Identify monitors")),
@@ -71,6 +72,7 @@ pub fn create(out: &Out) -> Result<Tray, String> {
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
         let c = match e.id.0.as_str() {
             "open" => Cmd::Show,
+            "prev" => Cmd::PrevImage,
             "next" => Cmd::NextImage,
             "apply" => Cmd::Apply,
             "identify" => Cmd::Identify,
