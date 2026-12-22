@@ -125,6 +125,26 @@ fn encode(c: &Cmd) -> String {
 }
 
 /// Einzige Instanz? Die Sperre gilt, solange der Rückgabewert lebt.
+/// Beim Neustart wartet die neue Instanz kurz, bis die alte beendet ist
+pub fn announce_restart(dir: &Path) {
+    let _ = std::fs::write(dir.join("neustart"), "");
+}
+pub fn cancel_restart(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join("neustart"));
+}
+
+pub fn single_instance_or_wait(dir: &Path) -> Option<File> {
+    let announced = std::fs::metadata(dir.join("neustart")).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() < 60));
+    cancel_restart(dir);
+    for _ in 0..if announced { 100 } else { 0 } {
+        if let Some(f) = single_instance(dir) {
+            return Some(f);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    single_instance(dir)
+}
+
 pub fn single_instance(dir: &Path) -> Option<File> {
     let f = File::options().create(true).truncate(false).write(true).open(dir.join("instanz.lock")).ok()?;
     f.try_lock().ok().map(|_| f)

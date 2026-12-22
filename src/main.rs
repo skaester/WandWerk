@@ -36,7 +36,7 @@ fn main() -> eframe::Result {
             return Ok(());
         }
     };
-    let Some(lock) = ipc::single_instance(&store.dir) else {
+    let Some(lock) = ipc::single_instance_or_wait(&store.dir) else {
         // Läuft schon: Befehle übergeben, ohne Befehl das Fenster zeigen
         let cmds = if cli.cmds.is_empty() && !cli.tray { vec![ipc::Cmd::Show] } else { cli.cmds };
         if !cmds.is_empty() {

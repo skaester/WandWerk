@@ -37,6 +37,7 @@ const MANAGERS: &[(&str, &str, &str)] = &[
     ("Lively Wallpaper", "lively", "lively wallpaper"),
     ("Bing Wallpaper", "bingwallpaperapp", "bingwallpaper"),
     ("John’s Background Switcher", "backgroundswitcher", "johnsbackgroundswitcher"),
+    ("BGInfo", "bginfo", "bginfo"),
     ("Actual Multiple Monitors", "actualmultiplemonitorscenter", "actual tools"),
 ];
 
@@ -271,6 +272,54 @@ mod win {
         Ok(())
     }
 
+    /// Hintergrund wieder einschalten: „Kein Bild“ (einfarbig) lässt SetWallpaper sonst wirkungslos
+    pub fn enable_background() -> Result<(), String> {
+        unsafe { wallpaper().and_then(|d| d.Enable(true)) }.map_err(|e| explain(&e))
+    }
+
+    /// Blendet Windows Hintergrundbilder aus (Barrierefreiheit: „Hintergrundbilder entfernen“)?
+    pub fn background_hidden() -> bool {
+        let mut b = BOOL(0);
+        unsafe { SystemParametersInfoW(SPI_GETDISABLEOVERLAPPEDCONTENT, 0, Some(&mut b as *mut _ as *mut _), Default::default()) }.is_ok() && b.as_bool()
+    }
+
+    pub fn show_background() -> Result<(), String> {
+        unsafe { SystemParametersInfoW(SPI_SETDISABLEOVERLAPPEDCONTENT, 0, None, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) }.map_err(|e| explain(&e))
+    }
+
+    /// Das über die klassische Schnittstelle gesetzte Bild
+    pub fn get_spanned() -> Option<String> {
+        let mut b = [0u16; 1024];
+        unsafe { SystemParametersInfoW(SPI_GETDESKWALLPAPER, b.len() as u32, Some(b.as_mut_ptr() as *mut _), Default::default()) }.ok()?;
+        Some(wide(&b))
+    }
+
+    /// Ein Bild über den ganzen Desktop setzen (klassische Schnittstelle, Modus „Strecken über alle Monitore“)
+    pub fn set_spanned(file: &Path) -> Result<(), String> {
+        let (k, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(r"Control Panel\Desktop").map_err(|e| e.to_string())?;
+        k.set_value("WallpaperStyle", &"22").and_then(|_| k.set_value("TileWallpaper", &"0")).map_err(|e| e.to_string())?;
+        let f = HSTRING::from(file.as_os_str());
+        unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(f.as_ptr() as *mut _), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) }.map_err(|e| explain(&e))
+    }
+
+    pub fn is_admin() -> bool {
+        unsafe { IsUserAnAdmin().as_bool() }
+    }
+
+    /// WandWerk ein zweites Mal starten – mit oder ohne Administratorrechte
+    pub fn start_again(admin: bool) -> Result<(), String> {
+        let exe = HSTRING::from(std::env::current_exe().map_err(|e| e.to_string())?.as_os_str());
+        // Ohne Rechte: der Explorer startet Programme mit den normalen Rechten des Benutzers
+        let r = unsafe {
+            if admin {
+                ShellExecuteW(None, windows::core::w!("runas"), &exe, None, None, SW_SHOWNORMAL)
+            } else {
+                ShellExecuteW(None, windows::core::w!("open"), windows::core::w!("explorer.exe"), &HSTRING::from(format!("\"{}\"", exe.to_string_lossy())), None, SW_SHOWNORMAL)
+            }
+        };
+        if r.0 as usize > 32 { Ok(()) } else { Err(t!("Windows hat den Start nicht erlaubt", "Windows did not allow the start").into()) }
+    }
+
     /// Namen aller laufenden Programme
     pub fn processes() -> Vec<String> {
         use windows::Win32::System::Diagnostics::ToolHelp::*;
@@ -318,7 +367,7 @@ mod win {
         let win = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
         let get = |n: &str| win.as_ref().ok().and_then(|k| k.get_value::<String, _>(n).ok()).unwrap_or_default();
         o.push(format!("Windows: {} {} (Build {})", get("EditionID"), get("DisplayVersion"), get("CurrentBuildNumber")));
-        o.push(format!("Administratorrechte: {}", unsafe { IsUserAnAdmin().as_bool() }));
+        o.push(format!("Administratorrechte: {}", is_admin()));
         let p = wallpaper_policy();
         o.push(if p.is_empty() { "Richtlinien: keine gefunden".into() } else { format!("Richtlinien:\n{}", p.iter().map(|x| format!("  {} – {}", x.0, x.1)).collect::<Vec<_>>().join("\n")) });
         let all = processes();
@@ -328,6 +377,42 @@ mod win {
         o.push(format!("Laufende Wallpaper-Programme: {}", if known.is_empty() { "keine bekannten".into() } else { known.join(", ") }));
         let d = RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Control Panel\Desktop").and_then(|k| k.get_value::<String, _>("WallPaper"));
         o.push(format!("Control Panel\\Desktop WallPaper: {}", d.unwrap_or_else(|e| e.to_string())));
+        o.push(format!("Klassisch gesetzt: {}", get_spanned().unwrap_or_default()));
+        o.push(format!("Hintergrundbilder ausgeblendet: {}", background_hidden()));
+        o.push(format!("Fernsitzung: {}", unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0));
+        let write = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(r"Control Panel\Desktop", KEY_SET_VALUE);
+        o.push(format!("Einstellungen schreibbar: {}", write.map_or_else(|e| e.to_string(), |_| "true".into())));
+        // Weitere Vorgaben, deren Name nach Hintergrund oder Design klingt
+        for (hive, h) in [(HKEY_CURRENT_USER, "HKCU"), (HKEY_LOCAL_MACHINE, "HKLM")] {
+            for sub in [
+                r"Software\Microsoft\Windows\CurrentVersion\Policies\System",
+                r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer",
+                r"Software\Microsoft\Windows\CurrentVersion\Policies\ActiveDesktop",
+                r"Software\Policies\Microsoft\Windows\Personalization",
+                r"Software\Policies\Microsoft\Windows\Control Panel\Desktop",
+                r"Software\Microsoft\PolicyManager\current\device\Personalization",
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\Wallpapers",
+            ] {
+                let Ok(k) = RegKey::predef(hive).open_subkey(sub) else { continue };
+                for (n, v) in k.enum_values().flatten() {
+                    let l = n.to_lowercase();
+                    if ["wallpaper", "desktop", "theme", "background"].iter().any(|w| l.contains(w)) && !l.contains("history") {
+                        o.push(format!("  {h}\\{sub}: {n} = {}", v.to_string().chars().take(200).collect::<String>()));
+                    }
+                }
+            }
+        }
+        let themes = std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(r"Microsoft\Windows\Themes");
+        match std::fs::read_dir(&themes) {
+            Err(e) => o.push(format!("Themes-Ordner: {e}")),
+            Ok(d) => {
+                for f in d.flatten().filter(|f| f.file_name().to_string_lossy().starts_with("Transcoded")) {
+                    let m = f.metadata().ok();
+                    let age = m.as_ref().and_then(|m| m.modified().ok()?.elapsed().ok()).map_or(0, |a| a.as_secs());
+                    o.push(format!("  Themes\\{}: {} Byte, vor {age} s", f.file_name().to_string_lossy(), m.map_or(0, |m| m.len())));
+                }
+            }
+        }
         unsafe {
             match wallpaper() {
                 Err(e) => o.push(format!("IDesktopWallpaper: {}", explain(&e))),
@@ -637,17 +722,43 @@ mod sim {
     }
 
     pub fn get_wallpaper(id: &str) -> Option<String> {
+        // Datei `leer`: Setzen je Monitor bleibt wirkungslos, nur der klassische Weg geht
+        if home().join("leer").exists() {
+            return Some(get_spanned().unwrap_or_default());
+        }
         std::fs::read_to_string(home().join(format!("desktop-{id}.txt"))).ok()
     }
     pub fn set_wallpaper(id: &str, file: &Path) -> Result<(), String> {
         // Richtlinie oder DisplayFusion: Windows meldet Erfolg, ändert aber nichts
-        if home().join("richtlinie").exists() || home().join("programme").exists() {
+        if home().join("richtlinie").exists() || home().join("programme").exists() || home().join("leer").exists() {
             return Ok(());
         }
         std::fs::write(home().join(format!("desktop-{id}.txt")), file.display().to_string()).map_err(|e| e.to_string())
     }
     pub fn wallpaper_policy() -> Vec<(String, String)> {
         std::fs::read_to_string(home().join("richtlinie")).map(|t| vec![(t!("Desktophintergrund vorgegeben", "Desktop wallpaper is prescribed").into(), t.trim().to_string())]).unwrap_or_default()
+    }
+    pub fn enable_background() -> Result<(), String> {
+        Ok(())
+    }
+    /// Datei `ausgeblendet`
+    pub fn background_hidden() -> bool {
+        home().join("ausgeblendet").exists()
+    }
+    pub fn show_background() -> Result<(), String> {
+        std::fs::remove_file(home().join("ausgeblendet")).map_err(|e| e.to_string())
+    }
+    pub fn get_spanned() -> Option<String> {
+        std::fs::read_to_string(home().join("gespannt.txt")).ok()
+    }
+    pub fn set_spanned(file: &Path) -> Result<(), String> {
+        std::fs::write(home().join("gespannt.txt"), file.display().to_string()).map_err(|e| e.to_string())
+    }
+    pub fn is_admin() -> bool {
+        home().join("admin").exists()
+    }
+    pub fn start_again(_admin: bool) -> Result<(), String> {
+        std::env::current_exe().and_then(|e| std::process::Command::new(e).spawn()).map(|_| ()).map_err(|e| e.to_string())
     }
     /// Datei `programme`: ein Programm je Zeile
     pub fn processes() -> Vec<String> {

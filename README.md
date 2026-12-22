@@ -80,7 +80,9 @@ dem Schalter an, den Explorer neu zu starten.
 
 Gibt eine Firmen-Richtlinie das Wallpaper vor (Gruppenrichtlinie oder Intune), kann WandWerk es nicht ändern, auch nicht mit
 Administratorrechten; das kann nur die IT freigeben. WandWerk zeigt dann einen Hinweis über den Monitoren. Ebenso, wenn ein anderes Programm (z. B. DisplayFusion, UltraMon, Wallpaper
-Engine) das Wallpaper selbst verwaltet: Dessen Wallpaper-Funktion muss ausgeschaltet werden, es kann immer nur eines gelten. In allen
+Engine) das Wallpaper selbst verwaltet: Dessen Wallpaper-Funktion muss ausgeschaltet werden, es kann immer nur eines gelten.
+Nimmt Windows die Bilder je Monitor nicht an, setzt WandWerk ersatzweise ein zusammengesetztes Bild über alle Monitore.
+Zum Ausprobieren gibt es im Menü „Als Administrator neu starten“; nötig sind diese Rechte normalerweise nicht. In allen
 anderen Fällen hilft ☰ → Diagnose: ein kopierbarer Bericht mit den Antworten und Fehlercodes von Windows.
 
 ## PowerToys

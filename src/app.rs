@@ -104,6 +104,8 @@ pub struct App {
     diagnosis: String,
     /// Programm, das unser Wallpaper überschreibt
     manager: Option<&'static str>,
+    /// Windows blendet alle Hintergrundbilder aus
+    background_hidden: bool,
     /// Taskleisten-Einstellung von Windows und wann sie zuletzt gelesen wurde
     taskbar: (desktop::Taskbar, Instant),
     taskbar_set: Option<Instant>,
@@ -179,6 +181,7 @@ impl App {
             policy: desktop::wallpaper_policy(),
             diagnosis: String::new(),
             manager: None,
+            background_hidden: false,
             update: None,
             update_busy: false,
             update_msg: String::new(),
@@ -490,6 +493,7 @@ impl App {
                 Event::Restored(n) => self.status = (tf!("Ein anderes Programm hatte das Wallpaper geändert – auf {n} Monitor(en) wiederhergestellt", "Another program had changed the wallpaper – restored on {n} monitor(s)"), Some(true)),
                 Event::Diagnosis(t) => self.diagnosis = t,
                 Event::Manager(m) => self.manager = m,
+                Event::Hidden(h) => self.background_hidden = h,
                 Event::Failed(e) => self.status = (e, Some(false)),
                 Event::Thumb { key, result } => {
                     let t = match result {
@@ -585,6 +589,32 @@ impl App {
                 self.update = None;
                 self.status = (tf!("Update nicht möglich: {e}", "Update failed: {e}"), Some(false));
             }
+        }
+    }
+
+    /// Mit oder ohne Administratorrechte neu starten
+    fn restart(&mut self, admin: bool) {
+        self.save();
+        crate::ipc::announce_restart(&self.store.dir);
+        match desktop::start_again(admin) {
+            Ok(()) => self.quit(),
+            Err(e) => {
+                crate::ipc::cancel_restart(&self.store.dir);
+                self.status = (tf!("Neustart nicht möglich: {e}", "Could not restart: {e}"), Some(false));
+            }
+        }
+    }
+
+    fn restart_button(&mut self, ui: &mut Ui) {
+        let admin = desktop::is_admin();
+        let (l, h) = if admin {
+            (t!("Ohne Administratorrechte neu starten", "Restart without administrator rights"), t!("WandWerk läuft gerade als Administrator. Bilder aus dem Explorer lassen sich dann oft nicht ins Fenster ziehen.", "WandWerk is running as administrator. Pictures often cannot be dragged in from Explorer then."))
+        } else {
+            (t!("Als Administrator neu starten", "Restart as administrator"), t!("Windows fragt nach deiner Zustimmung. Gilt bis zum nächsten Start; Bilder lassen sich dann oft nicht aus dem Explorer ins Fenster ziehen.", "Windows asks for your consent. Applies until the next start; pictures often cannot be dragged in from Explorer then."))
+        };
+        if ui.button(l).on_hover_text(h).clicked() {
+            ui.close();
+            self.restart(!admin);
         }
     }
 
@@ -846,6 +876,7 @@ impl App {
             }
         }
         ui.separator();
+        self.restart_button(ui);
         if ui.button(t!("Profilordner öffnen", "Open profile folder")).clicked() {
             desktop::open(&self.store.dir.join("profile").to_string_lossy());
             ui.close();
@@ -1041,6 +1072,8 @@ impl App {
             self.policy_banner(ui);
         } else if let Some(m) = self.manager {
             self.manager_banner(ui, m);
+        } else if self.background_hidden {
+            self.hidden_banner(ui);
         }
         let all = ui.available_rect_before_wrap();
         self.span_rect = Rect::from_min_max(pos2(all.left(), all.bottom() - 46.0), all.max);
@@ -1982,6 +2015,20 @@ impl App {
             if ui.button(t!("Diagnose …", "Diagnostics …")).clicked() {
                 self.page = Some(Page::Diagnosis);
                 self.diagnose();
+            }
+        });
+    }
+
+    fn hidden_banner(&mut self, ui: &mut Ui) {
+        egui::Frame::new().fill(surface(ui)).stroke(Stroke::new(1.0, err_color(ui.visuals().dark_mode))).corner_radius(8.0).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(t!("Windows blendet Hintergrundbilder aus", "Windows hides wallpapers")).font(FontId::new(14.0, semi())));
+            ui.label(t!("In den Windows-Einstellungen zur Barrierefreiheit sind Hintergrundbilder abgeschaltet. Solange das so ist, bleibt der Desktop einfarbig.", "Wallpapers are turned off in the Windows accessibility settings. Until this changes, the desktop stays a solid color."));
+            if ui.button(t!("Hintergrundbilder einblenden", "Show wallpapers")).clicked() {
+                match desktop::show_background() {
+                    Ok(()) => self.send_job(true, true),
+                    Err(e) => self.status = (e, Some(false)),
+                }
             }
         });
     }

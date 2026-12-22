@@ -28,6 +28,8 @@ pub enum Event {
     Diagnosis(String),
     /// Dieses Programm verwaltet das Wallpaper und überstimmt WandWerk (None = keins mehr)
     Manager(Option<&'static str>),
+    /// Windows blendet Hintergrundbilder aus (Barrierefreiheit)
+    Hidden(bool),
     Thumb { key: ThumbKey, result: Result<Thumb, String> },
     Update(Result<Option<crate::update::Manifest>, String>),
     UpdateReady(crate::update::Manifest, PathBuf),
@@ -181,6 +183,8 @@ enum Done {
     Nothing,
     Set,
     Restored,
+    /// Windows zeigt das Bild nicht an; `run` versucht den klassischen Weg
+    Refused(String),
 }
 
 struct Engine {
@@ -195,6 +199,9 @@ struct Engine {
     guards: HashMap<String, Guard>,
     /// Monitor-ID → Datei, die Windows nicht angenommen hat, und der Grund (erst mit „Anwenden“ erneut versuchen)
     refused: HashMap<String, (PathBuf, String)>,
+    /// Setzen je Monitor wirkt auf diesem PC nicht: ein Bild über alle Monitore setzen
+    classic: bool,
+    spanned: Option<PathBuf>,
 }
 
 impl Engine {
@@ -217,11 +224,16 @@ impl Engine {
             self.guards.clear();
         }
         let mons = j.profile.arranged(&j.monitors);
+        let mut refusals = vec![];
+        if j.force {
+            self.classic = false;
+        }
         for m in &j.monitors {
             let items: Vec<(&Layer, R, &Result<Found, String>)> =
                 j.profile.layers.iter().zip(&found).filter_map(|(l, f)| geometry::layer_area(l, m, &mons, j.profile.bezel).map(|a| (l, a, f))).collect();
             if items.is_empty() {
                 // Nichts zugeordnet: Bild von Windows stehen lassen bzw. zurückholen
+                self.refused.remove(&m.id);
                 if self.back_to_original(m) {
                     changed += 1;
                 }
@@ -236,7 +248,19 @@ impl Engine {
                 Ok(Done::Nothing) => {}
                 Ok(Done::Set) => changed += 1,
                 Ok(Done::Restored) => restored += 1,
+                Ok(Done::Refused(e)) => refusals.push(e),
                 Err(e) => errors.push(e),
+            }
+        }
+        if !refusals.is_empty() {
+            match if self.classic { self.span(j) } else { Err(String::new()) } {
+                Ok(Done::Set) => changed += j.monitors.len(),
+                Ok(Done::Restored) => restored += j.monitors.len(),
+                Ok(_) => {}
+                Err(e) => {
+                    errors.extend(refusals);
+                    errors.extend((!e.is_empty()).then_some(e));
+                }
             }
         }
         self.clean();
@@ -259,8 +283,8 @@ impl Engine {
         // Alles, was das Ergebnis beeinflusst
         format!("1 {} {}x{} {:?} {items:?}", m.id, m.w, m.h, j.profile.background).hash(&mut h);
         let file = self.store.render.join(format!("{:016x}.png", h.finish()));
-        if !j.force && let Some((_, why)) = self.refused.get(&m.id).filter(|r| r.0 == file) {
-            return Err(why.clone());
+        if !j.force && let Some((_, why)) = self.refused.get(&m.id).filter(|r| r.0 == file && file.exists()) {
+            return Ok(Done::Refused(why.clone()));
         }
         let current = desktop::get_wallpaper(&m.id);
         let ours = current.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&file.to_string_lossy()));
@@ -304,15 +328,33 @@ impl Engine {
         // Steht hier schon ein Bild von WandWerk, ist ein fremdes nicht das von „vor WandWerk“
         let first = !self.last.contains_key(&m.id);
         let before = current.clone();
+        if self.classic {
+            // Je Monitor hat es gerade nicht gewirkt; erst „Anwenden“ versucht es wieder
+            let why = self.refused.get(&m.id).map(|r| r.1.clone()).unwrap_or_default();
+            self.refused.insert(m.id.clone(), (file, why.clone()));
+            return Ok(Done::Refused(why));
+        }
         if let Some(c) = current.filter(|c| first && !c.is_empty() && !render_dir_file(c, &self.store.render)) {
             self.originals.insert(m.id.clone(), c);
             let _ = std::fs::write(self.originals_file(), toml::to_string(&self.originals).unwrap_or_default());
         }
-        let refused = match desktop::set_wallpaper(&m.id, &file) {
+        let policy = !desktop::wallpaper_policy().is_empty();
+        let mut set = desktop::set_wallpaper(&m.id, &file).map(|_| overruled(m, 1, before.as_deref(), &file));
+        if matches!(&set, Ok(Some(c)) if c.is_empty()) && !policy {
+            // Kein fremdes Bild, sondern gar keins: Hintergrund einschalten und noch einmal
+            let on = desktop::enable_background();
+            set = desktop::set_wallpaper(&m.id, &file).map(|_| overruled(m, 2, before.as_deref(), &file));
+            if let Err(e) = on {
+                trace(format!("{}, Einschalten: {e}", m.name));
+            }
+        }
+        self.out.send(Event::Hidden(desktop::background_hidden()));
+        let refused = match set {
             Err(e) => Some(e),
             // Windows kann Erfolg melden und trotzdem nichts ändern, oder ein anderes Programm ist schneller
-            Ok(()) => overruled(m, before.as_deref(), &file).map(|c| {
-                let who = desktop::wallpaper_policy().is_empty().then(|| desktop::manager_of(&c, &desktop::processes())).flatten();
+            Ok(foreign) => foreign.map(|c| {
+                let who = (!policy).then(|| desktop::manager_of(&c, &desktop::processes())).flatten();
+                self.classic = !policy && who.is_none();
                 self.out.send(Event::Manager(who));
                 match who {
                     Some(p) => tf!("{p} setzt sein eigenes Wallpaper – siehe Hinweis über den Monitoren", "{p} sets its own wallpaper – see the note above the monitors"),
@@ -321,19 +363,67 @@ impl Engine {
             }),
         };
         if let Some(e) = refused {
-            let e = if !desktop::wallpaper_policy().is_empty() {
+            let e = if policy {
                 format!("{e} – {}", t!("eine Richtlinie gibt das Wallpaper vor", "a policy prescribes the wallpaper"))
             } else {
                 format!("{e} ({})", t!("Einzelheiten: Menü → Diagnose", "details: menu → Diagnostics"))
             };
             self.last.remove(&m.id);
             self.refused.insert(m.id.clone(), (file, e.clone()));
-            return Err(e);
+            return Ok(Done::Refused(e));
         }
         if self.refused.remove(&m.id).is_some() {
             self.out.send(Event::Manager(None));
         }
         self.last.insert(m.id.clone(), file);
+        Ok(if restore { Done::Restored } else { Done::Set })
+    }
+
+    /// Ersatzweg: die fertigen Bilder aller Monitore zu einem zusammensetzen und über die klassische Schnittstelle setzen
+    fn span(&mut self, j: &Job) -> Result<Done, String> {
+        let mut h = DefaultHasher::new();
+        let mut tiles = vec![];
+        for m in &j.monitors {
+            let f = self.refused.get(&m.id).map(|r| r.0.clone());
+            // Fremde Bilder auf nicht zugeordneten Monitoren würden dabei verloren gehen
+            if f.is_none() && desktop::get_wallpaper(&m.id).is_some_and(|c| !c.is_empty() && !render_dir_file(&c, &self.store.render)) {
+                return Err(t!("Ersatzweg nicht möglich: Ein Monitor zeigt ein fremdes Bild", "Fallback not possible: one monitor shows a foreign picture").into());
+            }
+            tiles.push((m, f));
+        }
+        for (m, f) in &tiles {
+            (m.x, m.y, m.w, m.h, f).hash(&mut h);
+        }
+        j.profile.background.hash(&mut h);
+        let file = self.store.render.join(format!("span-{:016x}.png", h.finish()));
+        let ours = desktop::get_spanned().is_some_and(|c| c.eq_ignore_ascii_case(&file.to_string_lossy()));
+        let restore = !j.force && self.spanned.as_ref() == Some(&file);
+        if restore {
+            if ours || !j.protect {
+                return Ok(Done::Nothing);
+            }
+            match self.guards.entry("*".into()).or_default().ask(Instant::now()) {
+                Verdict::Restore => {}
+                Verdict::GiveUp => return Err(t!("Ein anderes Programm ändert das Wallpaper immer wieder", "Another program keeps changing the wallpaper").into()),
+                Verdict::Paused => return Ok(Done::Nothing),
+            }
+        } else {
+            self.guards.remove("*");
+        }
+        if j.force || !file.exists() {
+            let tmp = file.with_extension("tmp");
+            write_png(&tmp, &compose(&tiles, j.profile.background)?)?;
+            std::fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
+        }
+        desktop::set_spanned(&file)?;
+        std::thread::sleep(Duration::from_millis(700));
+        let now = desktop::get_spanned().unwrap_or_default();
+        let shown: Vec<String> = j.monitors.iter().map(|m| desktop::get_wallpaper(&m.id).unwrap_or_default()).collect();
+        trace(format!("Ersatzweg: {now} | je Monitor: {}", shown.join(" ; ")));
+        if !now.eq_ignore_ascii_case(&file.to_string_lossy()) {
+            return Err(t!("Auch der Ersatzweg wirkte nicht", "The fallback had no effect either").into());
+        }
+        self.spanned = Some(file);
         Ok(if restore { Done::Restored } else { Done::Set })
     }
 
@@ -355,7 +445,7 @@ impl Engine {
 
     /// Alte Bilder löschen: behalten werden die gesetzten (auch von abgesteckten Monitoren) und die 12 neuesten.
     fn clean(&self) {
-        let keep: HashSet<&PathBuf> = self.last.values().collect();
+        let keep: HashSet<&PathBuf> = self.last.values().chain(self.refused.values().map(|r| &r.0)).chain(&self.spanned).collect();
         let mut old: Vec<_> = std::fs::read_dir(&self.store.render)
             .into_iter()
             .flatten()
@@ -373,8 +463,32 @@ impl Engine {
 /// Was nach dem letzten Setzen je Monitor geschah (für die Diagnose)
 pub static TRACE: Mutex<Vec<String>> = Mutex::new(vec![]);
 
+fn trace(line: String) {
+    let mut t = TRACE.lock().unwrap_or_else(|e| e.into_inner());
+    // Je Schritt nur der letzte Stand
+    let head = line.split(": ").next().unwrap_or_default().to_string() + ": ";
+    t.retain(|l| !l.starts_with(&head));
+    t.push(line);
+}
+
+/// Bilder an ihre Stelle auf dem gesamten Desktop setzen
+fn compose(tiles: &[(&Monitor, Option<PathBuf>)], [r, g, b]: [u8; 3]) -> Result<RgbaImage, String> {
+    let left = tiles.iter().map(|t| t.0.x).min().unwrap_or(0);
+    let top = tiles.iter().map(|t| t.0.y).min().unwrap_or(0);
+    let right = tiles.iter().map(|t| t.0.x + t.0.w).max().unwrap_or(1);
+    let bottom = tiles.iter().map(|t| t.0.y + t.0.h).max().unwrap_or(1);
+    let mut all = RgbaImage::from_pixel((right - left) as u32, (bottom - top) as u32, Rgba([r, g, b, 255]));
+    for (m, f) in tiles {
+        if let Some(f) = f {
+            let img = image::open(f).map_err(|e| e.to_string())?.to_rgba8();
+            image::imageops::replace(&mut all, &img, (m.x - left) as i64, (m.y - top) as i64);
+        }
+    }
+    Ok(all)
+}
+
 /// Nach dem Setzen beobachten, ob das Bild stehen bleibt. `Some(Bild)` = Windows zeigt ein fremdes.
-fn overruled(m: &Monitor, before: Option<&str>, file: &Path) -> Option<String> {
+fn overruled(m: &Monitor, attempt: u8, before: Option<&str>, file: &Path) -> Option<String> {
     let name = file.to_string_lossy();
     let ours = |c: &str| c.eq_ignore_ascii_case(&name);
     let start = Instant::now();
@@ -396,9 +510,7 @@ fn overruled(m: &Monitor, before: Option<&str>, file: &Path) -> Option<String> {
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let mut t = TRACE.lock().unwrap_or_else(|e| e.into_inner());
-    t.retain(|l| !l.starts_with(&format!("{}:", m.name)));
-    t.push(format!("{}: {}", m.name, seen.iter().map(|(ms, c)| format!("{ms} ms {c}")).collect::<Vec<_>>().join(" -> ")));
+    trace(format!("{}, Versuch {attempt}: {}", m.name, seen.iter().map(|(ms, c)| format!("{ms} ms {c}")).collect::<Vec<_>>().join(" -> ")));
     result
 }
 
@@ -416,7 +528,7 @@ pub fn engine(out: Out, store: Store) -> Sender<Work> {
     let (tx, rx) = channel::<Work>();
     std::thread::spawn(move || {
         desktop::init_thread();
-        let mut e = Engine { out, store, last: HashMap::new(), originals: HashMap::new(), complained: String::new(), guards: HashMap::new(), refused: HashMap::new() };
+        let mut e = Engine { out, store, last: HashMap::new(), originals: HashMap::new(), complained: String::new(), guards: HashMap::new(), refused: HashMap::new(), classic: false, spanned: None };
         e.originals = std::fs::read_to_string(e.originals_file()).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default();
         while let Ok(first) = rx.recv() {
             let (mut next, mut force, mut restore) = (first, false, false);
@@ -478,6 +590,28 @@ pub fn thumbs(out: Out) -> Sender<ThumbKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composes_the_whole_desktop() {
+        // Hochkant links oben versetzt (negative Lage) neben einem breiten Monitor
+        let dir = std::env::temp_dir().join(format!("wandwerk-span-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mon = |x, y, w, h| Monitor { x, y, w, h, ..Default::default() };
+        let (a, b) = (mon(0, 0, 34, 14), mon(-14, -6, 14, 25));
+        let f = dir.join("a.png");
+        write_png(&f, &RgbaImage::from_pixel(34, 14, Rgba([200, 0, 0, 255]))).unwrap();
+        let g = dir.join("b.png");
+        write_png(&g, &RgbaImage::from_pixel(14, 25, Rgba([0, 200, 0, 255]))).unwrap();
+        let all = compose(&[(&a, Some(f)), (&b, Some(g))], [1, 2, 3]).unwrap();
+        assert_eq!(all.dimensions(), (48, 25));
+        assert_eq!(all.get_pixel(0, 0).0, [0, 200, 0, 255]);
+        assert_eq!(all.get_pixel(13, 24).0, [0, 200, 0, 255]);
+        assert_eq!(all.get_pixel(14, 5).0, [1, 2, 3, 255]);
+        assert_eq!(all.get_pixel(14, 6).0, [200, 0, 0, 255]);
+        assert_eq!(all.get_pixel(47, 19).0, [200, 0, 0, 255]);
+        assert_eq!(all.get_pixel(47, 20).0, [1, 2, 3, 255]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn guard_stops_endless_fights() {
