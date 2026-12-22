@@ -138,6 +138,31 @@ pub fn text_icon_button(ui: &mut Ui, icon: Icon, label: &str, primary: bool) -> 
     resp
 }
 
+/// Aktionsknopf mit eigener Füllfarbe; `fill = None` zeichnet ihn grau und deaktiviert (nicht klickbar).
+/// Für die Fußzeilen „Verwerfen“ (rot) / „Übernehmen“ (blau), die grau sind, solange nichts geändert wurde.
+pub fn action_button(ui: &mut Ui, icon: Icon, label: &str, fill: Option<Color32>) -> egui::Response {
+    let v = ui.visuals().clone();
+    let on = fill.is_some();
+    let fg = match fill {
+        Some(c) if c.r() as u32 + c.g() as u32 + c.b() as u32 > 360 && !v.dark_mode => Color32::WHITE,
+        Some(_) => Color32::WHITE,
+        None => v.weak_text_color(),
+    };
+    let font = FontId::new(14.0, if on { semi() } else { egui::FontFamily::Proportional });
+    let g = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+    let size = vec2(g.size().x + 46.0, 36.0);
+    let sense = if on { Sense::click() } else { Sense::hover() };
+    let (r, resp) = ui.allocate_exact_size(size, sense);
+    let (bg, stroke) = match fill {
+        Some(c) => (if resp.hovered() { blend(c, Color32::WHITE, 0.12) } else { c }, Stroke::NONE),
+        None => (surface(ui), Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color)),
+    };
+    ui.painter().rect(r, CornerRadius::same(6), bg, stroke, StrokeKind::Inside);
+    icons::paint(ui.painter(), Rect::from_center_size(pos2(r.left() + 21.0, r.center().y), Vec2::splat(15.0)), icon, fg);
+    ui.painter().galley(pos2(r.left() + 34.0, r.center().y - g.size().y / 2.0), g, fg);
+    resp
+}
+
 pub fn accent(ui: &Ui) -> Color32 {
     if ui.visuals().dark_mode { Color32::from_rgb(0x4c, 0xc2, 0xff) } else { Color32::from_rgb(0x00, 0x5f, 0xb8) }
 }

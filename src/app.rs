@@ -1766,7 +1766,11 @@ impl App {
         {
             let c = self.settings.zone_color;
             let col = Color32::from_rgb(c[0], c[1], c[2]);
-            let tw = (scale * m.w as f32 / 500.0).clamp(1.0, 4.0);
+            let tw = if self.settings.zone_width == 0 {
+                (scale * m.w as f32 / 500.0).clamp(1.0, 4.0)
+            } else {
+                (self.settings.zone_width as f32 * scale).max(1.0)
+            };
             for z in zs {
                 let r = Rect::from_min_size(screen.min + vec2(z[0] * screen.width(), z[1] * screen.height()), vec2(z[2] * screen.width(), z[3] * screen.height()));
                 p.rect_stroke(r, 0.0, Stroke::new(tw, col), StrokeKind::Inside);
@@ -2840,15 +2844,34 @@ impl App {
                     }
                 });
                 ui.separator();
+                // Nur einfärben, wenn seit dem Öffnen etwas geändert wurde (ohne Hintergrund-Felder
+                // wie Update-Zeitstempel, Diashow-Index, zuletzt benutztes Profil …)
+                let stable = |s: &Settings| {
+                    let mut s = s.clone();
+                    s.update_checked = 0;
+                    s.skipped = 0;
+                    s.profile.clear();
+                    s.library.clear();
+                    s.last_used.clear();
+                    s.inches.clear();
+                    s.seen_intro = false;
+                    s
+                };
+                let changed = self.settings_backup.as_ref().map(stable) != Some(stable(&self.settings));
+                let blue = changed.then(|| accent(ui));
+                let red = changed.then(|| Color32::from_rgb(200, 64, 56));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if text_icon_button(ui, Icon::Check, t!("Übernehmen", "Apply"), true).clicked() {
+                    if action_button(ui, Icon::Check, t!("Übernehmen", "Apply"), blue).clicked() {
                         keep = true;
                     }
-                    if text_icon_button(ui, Icon::Close, t!("Verwerfen", "Discard"), false).clicked() {
+                    if action_button(ui, Icon::Close, t!("Verwerfen", "Discard"), red).clicked() {
                         discard = true;
                     }
                 });
             });
+        // Felder, die das fertige Bild beeinflussen (für sofortiges Neuzeichnen beim Schließen)
+        let render_keys = |s: &Settings| (s.zone_lines, s.zone_color, s.zone_width);
+        let before = self.settings_backup.as_ref().map(render_keys);
         if discard {
             self.discard_settings(ctx);
             open = false;
@@ -2863,6 +2886,10 @@ impl App {
             self.settings_backup = None;
             self.save_settings();
             self.page = None;
+            // Ändern sich die Zonen-Linien o. Ä., das Bild gleich neu setzen – nicht erst beim nächsten Refresh
+            if before != Some(render_keys(&self.settings)) && !self.monitors.is_empty() {
+                self.send_job(self.settings.auto_apply, false);
+            }
         } else {
             self.page = Some(page);
         }
