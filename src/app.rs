@@ -71,6 +71,8 @@ pub struct App {
     profile: Profile,
     /// Zustand auf der Festplatte
     saved: Profile,
+    /// Profil, für das zuletzt ein Anwenden ausgelöst wurde (für den „Anwenden“-Schalter)
+    applied: Option<Profile>,
     monitors: Vec<Monitor>,
     /// Alle von Windows gemeldeten Monitore, auch ignorierte (zum Wiederherstellen)
     all_mons: Vec<Monitor>,
@@ -164,6 +166,7 @@ impl App {
             thumb_tx: worker::thumbs(out.clone()),
             saved_settings: settings.clone(),
             saved: profile.clone(),
+            applied: None,
             profiles,
             profile,
             monitors: vec![],
@@ -417,10 +420,18 @@ impl App {
         self.pending = Some(Instant::now());
     }
 
+    /// Gibt es gegenüber dem zuletzt angewendeten Stand etwas Neues anzuwenden?
+    fn needs_apply(&self) -> bool {
+        !self.monitors.is_empty() && self.score() > 0 && self.applied.as_ref() != Some(&self.profile)
+    }
     fn send_job(&mut self, apply: bool, force: bool) {
         let fits = self.score() > 0;
         if apply && force && !fits {
             self.say(t!("Das Profil gehört zu einem anderen Monitor-Setup", "This profile belongs to a different monitor setup"));
+        }
+        if apply && fits {
+            // Der „Anwenden“-Schalter wird grau: Für diesen Stand wurde ein Anwenden ausgelöst.
+            self.applied = Some(self.profile.clone());
         }
         let _ = self.work.send(Work::Job(Job { profile: self.profile.clone(), monitors: self.monitors.clone(), skipped: self.settings.skipped, apply: apply && fits, force, protect: self.settings.protect && self.policy.is_empty(), override_lock: self.settings.override_lock }));
     }
@@ -525,6 +536,8 @@ impl App {
                     if self.settings.override_lock {
                         self.lock_beaten = false;
                     }
+                    // Anwenden ist fehlgeschlagen: Schalter wieder aktiv, damit man es erneut versuchen kann
+                    self.applied = None;
                     self.status = (e, Some(false));
                 }
                 Event::Thumb { key, result } => {
@@ -827,7 +840,15 @@ impl App {
                     self.settings.theme = self.settings.theme.next();
                     apply_theme(ui.ctx(), self.settings.theme);
                 }
-                if text_icon_button(ui, Icon::Check, t!("Anwenden", "Apply"), true).on_hover_text(t!("F5 – Hintergrundbilder jetzt neu setzen", "F5 – set the wallpapers again now")).clicked() {
+                let active = self.needs_apply();
+                let resp = text_icon_button(ui, Icon::Check, t!("Anwenden", "Apply"), active);
+                let clicked = resp.clicked();
+                resp.on_hover_text(if active {
+                    t!("F5 – Hintergrundbilder jetzt setzen", "F5 – set the wallpapers now")
+                } else {
+                    t!("Nichts anzuwenden – schon aktuell (F5 setzt trotzdem neu)", "Nothing to apply – already up to date (F5 sets again anyway)")
+                });
+                if active && clicked {
                     self.save();
                     self.send_job(true, true);
                 }
