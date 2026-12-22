@@ -289,12 +289,25 @@ mod win {
         Some(wide(&b))
     }
 
-    /// Ein Bild über den ganzen Desktop setzen (klassisch, Modus „Strecken über alle Monitore“)
+    /// Ein Bild über den ganzen Desktop setzen (klassisch, Modus „Strecken über alle Monitore“).
+    /// Derselbe Weg wie DisplayFusion: Sperre lösen, Registry schreiben, setzen, Windows zum Neuladen anstoßen.
     pub fn set_spanned(file: &Path) -> Result<(), String> {
+        // Eine Sperre im eigenen Konto (z. B. von DisplayFusion) würde das Setzen sonst blockieren
+        let _ = clear_user_wallpaper_lock();
         let (k, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(r"Control Panel\Desktop").map_err(|e| e.to_string())?;
-        k.set_value("WallpaperStyle", &"22").and_then(|_| k.set_value("TileWallpaper", &"0")).map_err(|e| e.to_string())?;
+        let p = file.to_string_lossy().to_string();
+        k.set_value("WallpaperStyle", &"22")
+            .and_then(|_| k.set_value("TileWallpaper", &"0"))
+            .and_then(|_| k.set_value("WallPaper", &p))
+            .map_err(|e| e.to_string())?;
         let f = HSTRING::from(file.as_os_str());
-        unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(f.as_ptr() as *mut _), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) }.map_err(|e| explain(&e))
+        let r = unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(f.as_ptr() as *mut _), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) };
+        // Explorer anstoßen, die Einstellung neu einzulesen (hilft, wenn das Bild sonst erst verzögert erscheint)
+        unsafe {
+            let s = HSTRING::from("Policy");
+            let _ = SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(s.as_ptr() as isize), SMTO_ABORTIFHUNG, 1500, None);
+        }
+        r.map_err(|e| explain(&e))
     }
 
     /// Ist die einzige Sperre der im eigenen Konto (HKCU) gesetzte Wert, den der Benutzer selbst wieder entfernen darf?

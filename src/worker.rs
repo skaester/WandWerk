@@ -342,13 +342,15 @@ impl Engine {
             write_png(&tmp, &compose(&tiles, j.profile.background)?)?;
             std::fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
         }
-        desktop::set_spanned(&file)?;
+        let set = desktop::set_spanned(&file);
         std::thread::sleep(Duration::from_millis(700));
         let now = desktop::get_spanned().unwrap_or_default();
-        trace(format!("Klassisch: {now}"));
+        let per: Vec<String> = j.monitors.iter().map(|m| desktop::get_wallpaper(&m.id).unwrap_or_default()).collect();
+        trace(format!("Klassisch: setzen={} · gespannt={now} · je Monitor: {} · Sperre noch da: {}", set.as_ref().map_or_else(|e| e.clone(), |_| "ok".into()), per.join(" | "), desktop::removable_lock()));
+        set?;
         if !now.eq_ignore_ascii_case(&file.to_string_lossy()) {
             self.spanned = None;
-            return Err(t!("Auch der klassische Weg wirkte nicht", "The classic way had no effect either").into());
+            return Err(t!("Windows hat das Bild trotz klassischem Weg nicht übernommen – vermutlich eine echte Richtlinie", "Windows did not accept the picture even the classic way – probably a real policy").into());
         }
         self.spanned = Some(file);
         Ok(if restore { Done::Restored } else { Done::Set })

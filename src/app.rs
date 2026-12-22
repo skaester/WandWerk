@@ -2027,17 +2027,24 @@ impl App {
         } else {
             tf!("Eine Richtlinie deiner IT regelt das Wallpaper ({}). WandWerk ändert es deshalb nicht; Administratorrechte helfen nicht. Eine Ausnahme kann nur deine IT einrichten.", "A policy of your IT controls the wallpaper ({}). WandWerk therefore does not change it; administrator rights do not help. Only your IT can make an exception.", names.join(", "))
         };
+        let help_text = t!("Entfernt nur in deinem eigenen Konto den Wert, der das Ändern verhindert, und setzt das Bild über den klassischen Weg (ein Gesamtbild über alle Monitore) – so, wie es auch DisplayFusion tut. Eine maschinenweite Vorgabe bleibt unberührt. Läuft DisplayFusion, schalte dort zusätzlich die Wallpaper-Verwaltung aus.", "Only in your own account, removes the value that prevents changing, and sets the picture the classic way (one combined image across all monitors) – the same way DisplayFusion does. A machine-wide policy is left untouched. If DisplayFusion runs, also turn off its wallpaper management there.");
         Self::notice(ui, t!("Hintergrundbild gesperrt", "Wallpaper locked"), &text, |ui| {
-            if removable && ui.button(t!("Sperre für mein Konto aufheben", "Lift the lock for my account")).on_hover_text(t!("Entfernt nur in deinem eigenen Konto den Wert, der das Ändern verhindert, und setzt das Bild über den klassischen Weg. Eine maschinenweite Vorgabe bleibt unberührt. Stammt die Sperre von einem Programm wie DisplayFusion, schalte dort zusätzlich die Wallpaper-Verwaltung aus.", "Only in your own account, removes the value that prevents changing, and sets the picture the classic way. A machine-wide policy is left untouched. If the lock comes from a program such as DisplayFusion, also turn off its wallpaper management there.")).clicked() {
-                self.settings.override_lock = true;
-                self.save();
-                self.send_job(true, true);
+            if removable {
+                let b = egui::Button::new(RichText::new(t!("Sperre aufheben und Bild setzen", "Lift the lock and set the picture")).color(egui::Color32::WHITE)).fill(accent(ui));
+                if ui.add(b).on_hover_text(help_text).clicked() {
+                    self.settings.override_lock = true;
+                    self.save();
+                    self.send_job(true, true);
+                }
             }
             if ui.button(t!("Diagnose …", "Diagnostics …")).clicked() {
                 self.page = Some(Page::Diagnosis);
                 self.diagnose();
             }
         });
+        if removable && self.settings.override_lock {
+            hint(ui, t!("Die Option ist eingeschaltet. Bleibt die Sperre trotzdem, setzt Windows sie sofort wieder – dann ist es vermutlich eine echte Richtlinie deiner IT.", "The option is on. If the lock remains anyway, Windows reapplies it at once – then it is probably a real policy of your IT."));
+        }
     }
 
     /// Rahmen für Hinweise über den Monitoren
