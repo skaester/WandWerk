@@ -1,7 +1,7 @@
 //! Fertiges Hintergrundbild je Monitor in dessen exakter Auflösung berechnen.
 
 use crate::geometry::{self, R};
-use crate::model::{Fit, Layer};
+use crate::model::{Fit, Layer, MonFrame};
 use fast_image_resize as fir;
 use image::{DynamicImage, ImageDecoder, ImageReader, Rgba, RgbaImage};
 use std::path::Path;
@@ -75,9 +75,25 @@ pub fn draw(canvas: &mut RgbaImage, img: &RgbaImage, area: R, l: &Layer) -> Resu
     let f = (l.frame as f64).min(area.w / 2.0 - 1.0).min(area.h / 2.0 - 1.0).max(0.0);
     let inner = if f > 0.0 { R::new(area.x + f, area.y + f, area.w - 2.0 * f, area.h - 2.0 * f) } else { area };
     if l.frame > 0 {
-        paint_frame(canvas, area, inner, l);
+        paint_ring(canvas, area, inner, l.frame_a, l.frame_b, l.frame_grad, l.frame_vert);
     }
     draw_inner(canvas, img, inner, l)
+}
+
+/// Gesamtbild (über mehrere Monitore) auf einen Monitor zeichnen: das Bild läuft
+/// durchgehend weiter, der Rahmen liegt aber um **diesen** Monitor – je Monitor eigen.
+pub fn draw_span(canvas: &mut RgbaImage, img: &RgbaImage, area: R, l: &Layer, mf: &MonFrame) -> Result<(), String> {
+    draw_inner(canvas, img, area, l)?;
+    if mf.frame > 0 {
+        let (cw, ch) = (canvas.width() as f64, canvas.height() as f64);
+        let f = (mf.frame as f64).min(cw / 2.0 - 1.0).min(ch / 2.0 - 1.0).max(0.0);
+        if f > 0.0 {
+            let outer = R::new(0.0, 0.0, cw, ch);
+            let inner = R::new(f, f, cw - 2.0 * f, ch - 2.0 * f);
+            paint_ring(canvas, outer, inner, mf.frame_a, mf.frame_b, mf.frame_grad, mf.frame_vert);
+        }
+    }
+    Ok(())
 }
 
 /// Zeichnet das Bild in `area` (ohne Rahmen).
@@ -128,23 +144,22 @@ pub fn behind(l: &Layer) -> Layer {
 }
 
 /// Farbe des Rahmens an einer Stelle – fest oder als Verlauf über `area`.
-fn frame_color(l: &Layer, x: f64, y: f64, area: R) -> Rgba<u8> {
-    if !l.frame_grad {
-        let [r, g, b] = l.frame_a;
-        return Rgba([r, g, b, 255]);
+fn frame_color(a: [u8; 3], b: [u8; 3], grad: bool, vert: bool, x: f64, y: f64, area: R) -> Rgba<u8> {
+    if !grad {
+        return Rgba([a[0], a[1], a[2], 255]);
     }
-    let t = if l.frame_vert { (y - area.y) / area.h.max(1.0) } else { (x - area.x) / area.w.max(1.0) };
+    let t = if vert { (y - area.y) / area.h.max(1.0) } else { (x - area.x) / area.w.max(1.0) };
     let t = t.clamp(0.0, 1.0);
     let mix = |a: u8, b: u8| (a as f64 + (b as f64 - a as f64) * t).round().clamp(0.0, 255.0) as u8;
-    Rgba([mix(l.frame_a[0], l.frame_b[0]), mix(l.frame_a[1], l.frame_b[1]), mix(l.frame_a[2], l.frame_b[2]), 255])
+    Rgba([mix(a[0], b[0]), mix(a[1], b[1]), mix(a[2], b[2]), 255])
 }
 
 /// Den Rahmenring (area ohne inner) auf der Leinwand füllen.
-fn paint_frame(canvas: &mut RgbaImage, area: R, inner: R, l: &Layer) {
+fn paint_ring(canvas: &mut RgbaImage, area: R, inner: R, a: [u8; 3], b: [u8; 3], grad: bool, vert: bool) {
     let screen = R::new(0.0, 0.0, canvas.width() as f64, canvas.height() as f64);
-    let Some(a) = area.intersect(screen) else { return };
-    let (x0, y0) = (a.x.round() as i64, a.y.round() as i64);
-    let (x1, y1) = ((a.x + a.w).round() as i64, (a.y + a.h).round() as i64);
+    let Some(ar) = area.intersect(screen) else { return };
+    let (x0, y0) = (ar.x.round() as i64, ar.y.round() as i64);
+    let (x1, y1) = ((ar.x + ar.w).round() as i64, (ar.y + ar.h).round() as i64);
     let (ix0, iy0) = (inner.x.round() as i64, inner.y.round() as i64);
     let (ix1, iy1) = ((inner.x + inner.w).round() as i64, (inner.y + inner.h).round() as i64);
     let (cw, ch) = (canvas.width() as i64, canvas.height() as i64);
@@ -154,7 +169,7 @@ fn paint_frame(canvas: &mut RgbaImage, area: R, inner: R, l: &Layer) {
             if in_y && x >= ix0 && x < ix1 {
                 continue; // der Bildbereich bleibt frei
             }
-            canvas.put_pixel(x as u32, y as u32, frame_color(l, x as f64, y as f64, area));
+            canvas.put_pixel(x as u32, y as u32, frame_color(a, b, grad, vert, x as f64, y as f64, area));
         }
     }
 }
@@ -243,6 +258,27 @@ mod tests {
         let mut c2 = canvas(200, 200);
         draw(&mut c2, &two(), R::new(0.0, 0.0, 200.0, 200.0), &g).unwrap();
         assert!(c2.get_pixel(0, 0).0[0] < 20 && c2.get_pixel(199, 0).0[0] > 235);
+    }
+
+    #[test]
+    fn span_frame_wraps_each_monitor() {
+        // Gesamtbild 400×200 über zwei Monitore 200×200, je Monitor 20 px grüner Rahmen.
+        let green = [0, 200, 0];
+        let mf = MonFrame { frame: 20, frame_a: green, ..Default::default() };
+        for (off, inner_want) in [(0.0, RED), (-200.0, BLUE)] {
+            let mut c = canvas(200, 200);
+            draw_span(&mut c, &two(), R::new(off, 0.0, 400.0, 200.0), &Layer::default(), &mf).unwrap();
+            // Rahmen rings um DIESEN Monitor (auch an der inneren Kante zum Nachbarn)
+            for (x, y) in [(0, 0), (199, 0), (0, 199), (199, 199), (100, 5), (5, 100), (195, 100)] {
+                assert_eq!(c.get_pixel(x, y).0, [0, 200, 0, 255], "Rahmen bei {x},{y} (off {off})");
+            }
+            // innen läuft das Bild durchgehend weiter
+            assert_eq!(*c.get_pixel(100, 100), inner_want);
+        }
+        // Ohne Rahmen (frame 0) bleibt das Bild unberührt bis zum Rand
+        let mut c = canvas(200, 200);
+        draw_span(&mut c, &two(), R::new(0.0, 0.0, 400.0, 200.0), &Layer::default(), &MonFrame::default()).unwrap();
+        assert_eq!(*c.get_pixel(0, 0), RED);
     }
 
     #[test]

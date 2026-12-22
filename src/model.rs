@@ -72,6 +72,25 @@ impl Fit {
 
 pub const FULL: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
+/// Rahmen eines einzelnen Monitors bei einem Gesamtbild über mehrere Monitore.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct MonFrame {
+    /// Schlüssel des Monitors
+    pub key: String,
+    pub frame: u32,
+    pub frame_a: [u8; 3],
+    pub frame_b: [u8; 3],
+    pub frame_grad: bool,
+    pub frame_vert: bool,
+}
+
+impl Default for MonFrame {
+    fn default() -> Self {
+        MonFrame { key: String::new(), frame: 0, frame_a: [255, 255, 255], frame_b: [0, 0, 0], frame_grad: false, frame_vert: false }
+    }
+}
+
 /// Ein platziertes Bild (oder ein Ordner als Diashow).
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
@@ -108,13 +127,15 @@ pub struct Layer {
     pub frame_grad: bool,
     /// Verlauf senkrecht (oben→unten) statt waagerecht
     pub frame_vert: bool,
+    /// Nur Gesamtbild: eigener Rahmen je Monitor (ohne Eintrag gilt der Rahmen oben)
+    pub mon_frames: Vec<MonFrame>,
     /// Bereich auf dem Monitor (x, y, w, h als Anteil), z. B. eine FancyZones-Zone
     pub area: [f32; 4],
 }
 
 impl Default for Layer {
     fn default() -> Self {
-        Layer { monitor: String::new(), members: vec![], path: String::new(), folder: false, extra: vec![], interval: 0, fit: Fit::Cover, zoom: 1.0, align: [0.0; 2], turns: 0, mirror: false, blur: false, dim: 0.0, frame: 0, frame_a: [255, 255, 255], frame_b: [0, 0, 0], frame_grad: false, frame_vert: false, area: FULL }
+        Layer { monitor: String::new(), members: vec![], path: String::new(), folder: false, extra: vec![], interval: 0, fit: Fit::Cover, zoom: 1.0, align: [0.0; 2], turns: 0, mirror: false, blur: false, dim: 0.0, frame: 0, frame_a: [255, 255, 255], frame_b: [0, 0, 0], frame_grad: false, frame_vert: false, mon_frames: vec![], area: FULL }
     }
 }
 
@@ -128,6 +149,16 @@ impl Layer {
     }
     pub fn is_span(&self) -> bool {
         self.monitor.is_empty()
+    }
+    /// Rahmen-Einstellung für einen Monitor: beim Gesamtbild ein eigener je Monitor,
+    /// sonst (oder ohne eigenen Eintrag) der Rahmen der Ebene.
+    pub fn frame_for(&self, key: &str) -> MonFrame {
+        if self.is_span()
+            && let Some(mf) = self.mon_frames.iter().find(|m| m.key == key && m.frame > 0)
+        {
+            return mf.clone();
+        }
+        MonFrame { key: key.into(), frame: self.frame, frame_a: self.frame_a, frame_b: self.frame_b, frame_grad: self.frame_grad, frame_vert: self.frame_vert }
     }
     pub fn is_full(&self) -> bool {
         self.area == FULL

@@ -144,6 +144,8 @@ pub struct App {
     span_rect: Rect,
     /// Modus „Monitore anordnen“
     arranging: bool,
+    /// Beim Gesamtbild: welcher Monitor im Rahmen-Abschnitt gerade bearbeitet wird (None = alle)
+    frame_mon: Option<String>,
     moving: Option<Moving>,
     /// Maßstab und Bildschirmposition des Punkts (0, 0) der Anordnung
     view: (f32, Pos2),
@@ -228,6 +230,7 @@ impl App {
             canvas_rect: Rect::NOTHING,
             span_rect: Rect::NOTHING,
             arranging: false,
+            frame_mon: None,
             moving: None,
             view: (1.0, Pos2::ZERO),
             identify: None,
@@ -454,10 +457,6 @@ impl App {
         self.pending = Some(Instant::now());
     }
 
-    /// Gibt es gegenüber dem zuletzt angewendeten Stand etwas Neues anzuwenden?
-    fn needs_apply(&self) -> bool {
-        !self.monitors.is_empty() && self.score() > 0 && self.applied.as_ref() != Some(&self.profile)
-    }
     fn send_job(&mut self, apply: bool, force: bool) {
         let fits = self.score() > 0;
         if apply && force && !fits {
@@ -883,36 +882,18 @@ impl App {
                     self.settings.theme = self.settings.theme.next();
                     apply_theme(ui.ctx(), self.settings.theme);
                 }
-                let active = self.needs_apply();
-                let resp = text_icon_button(ui, Icon::Check, t!("Speichern", "Save"), active);
-                let clicked = resp.clicked();
-                resp.on_hover_text(if active {
-                    t!("F5 – Hintergrundbilder jetzt setzen", "F5 – set the wallpapers now")
-                } else {
-                    t!("Nichts anzuwenden – schon aktuell (F5 setzt trotzdem neu)", "Nothing to apply – already up to date (F5 sets again anyway)")
-                });
-                if active && clicked {
-                    self.save();
-                    self.send_job(true, true);
-                }
-                if self.profile.layers.iter().any(|l| l.folder)
-                    && text_icon_button(ui, Icon::Next, t!("Nächstes Bild", "Next picture"), false).clicked()
-                {
-                    self.command(Cmd::NextImage);
-                }
+                vsep(ui);
+                // Rückgängig – nur Symbol, grau wenn nichts rückgängig zu machen ist
                 let can_undo = !self.undo.is_empty();
-                let undo = danger_button(ui, Icon::Undo, t!("Rückgängig", "Undo"), can_undo).on_hover_text(if can_undo {
-                    t!("Strg + Z", "Ctrl + Z")
-                } else {
-                    t!("Nichts rückgängig zu machen", "Nothing to undo")
-                });
+                let undo = ui.add_enabled_ui(can_undo, |ui| icon_button(ui, Icon::Undo, if can_undo { t!("Rückgängig (Strg + Z)", "Undo (Ctrl + Z)") } else { t!("Nichts rückgängig zu machen", "Nothing to undo") }, 36.0)).inner;
                 if can_undo && undo.clicked() {
                     self.do_undo();
                 }
-                if !self.redo.is_empty()
-                    && text_icon_button(ui, Icon::Redo, t!("Wiederholen", "Redo"), false).on_hover_text(t!("Strg + Y", "Ctrl + Y")).clicked()
-                {
+                if !self.redo.is_empty() && icon_button(ui, Icon::Redo, t!("Wiederholen (Strg + Y)", "Redo (Ctrl + Y)"), 36.0).clicked() {
                     self.do_redo();
+                }
+                if self.profile.layers.iter().any(|l| l.folder) && icon_button(ui, Icon::Next, t!("Nächstes Bild", "Next picture"), 36.0).clicked() {
+                    self.command(Cmd::NextImage);
                 }
             });
         });
@@ -1578,9 +1559,16 @@ impl App {
         let mut geo: Vec<(usize, R, R)> = vec![];
         for (i, l) in &layers {
             let Some(a) = geometry::layer_area(l, m, mons, self.profile.bezel) else { continue };
-            // Rahmen: das Bild in den inneren Bereich setzen
-            let f = l.frame as f64;
-            let af = if l.frame > 0 { R::new(a.x + f, a.y + f, (a.w - 2.0 * f).max(1.0), (a.h - 2.0 * f).max(1.0)) } else { a };
+            // Rahmen beim Einzelbild: Bild nach innen rücken. Beim Gesamtbild läuft das Bild
+            // durch; der Rahmen liegt um den Monitor (je Monitor eigen).
+            let span = l.is_span();
+            let mf = l.frame_for(&m.key);
+            let af = if !span && l.frame > 0 {
+                let f = l.frame as f64;
+                R::new(a.x + f, a.y + f, (a.w - 2.0 * f).max(1.0), (a.h - 2.0 * f).max(1.0))
+            } else {
+                a
+            };
             let clip = to_rect(a, screen, scale).intersect(screen);
             let found = match self.found.get(*i) {
                 Some(Ok(f)) if l.folder => Some(f.path.clone()),
@@ -1612,8 +1600,13 @@ impl App {
                     note(ui, clip, &e, err_color(true));
                 }
             }
-            if l.frame > 0 {
-                paint_frame_preview(&p.with_clip_rect(clip), to_rect(a, screen, scale), to_rect(af, screen, scale), l);
+            if span {
+                if mf.frame > 0 {
+                    let inner = screen.shrink(mf.frame as f32 * scale);
+                    paint_frame_preview(&p.with_clip_rect(clip.intersect(screen)), screen, inner, mf.frame_a, mf.frame_b, mf.frame_grad, mf.frame_vert);
+                }
+            } else if l.frame > 0 {
+                paint_frame_preview(&p.with_clip_rect(clip), to_rect(a, screen, scale), to_rect(af, screen, scale), l.frame_a, l.frame_b, l.frame_grad, l.frame_vert);
             }
         }
         if layers.is_empty() {
@@ -2100,29 +2093,91 @@ impl App {
             if matches!(l.fit, Fit::Contain | Fit::Original) {
                 ui.checkbox(&mut l.blur, t!("Ränder mit unscharfem Bild füllen", "Fill the borders with the blurred picture"));
             }
-            // Farbiger Rahmen um das Bild
-            let mut framed = l.frame > 0;
+            // Farbiger Rahmen um das Bild (beim Gesamtbild je Monitor einstellbar)
+            let members: Vec<(String, String)> = if l.is_span() {
+                self.profile.setup.iter().filter(|m| l.covers(&m.key)).map(|m| (m.key.clone(), m.name.clone())).collect()
+            } else {
+                Vec::new()
+            };
+            let per_mon = members.len() > 1;
+            let framed_now = l.frame > 0 || l.mon_frames.iter().any(|f| f.frame > 0);
+            let mut framed = framed_now;
             ui.checkbox(&mut framed, t!("Rahmen um das Bild", "Frame around the picture"));
-            if framed != (l.frame > 0) {
-                l.frame = if framed { 40 } else { 0 };
+            if framed != framed_now {
+                if framed {
+                    l.frame = 40;
+                } else {
+                    l.frame = 0;
+                    l.mon_frames.clear();
+                }
             }
-            if l.frame > 0 {
+            if l.frame > 0 || l.mon_frames.iter().any(|f| f.frame > 0) {
+                let mut target: Option<String> = match &self.frame_mon {
+                    Some(k) if per_mon && members.iter().any(|(mk, _)| mk == k) => Some(k.clone()),
+                    _ => None,
+                };
+                if per_mon {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(t!("Rahmen für", "Frame for"));
+                        if ui.selectable_label(target.is_none(), t!("Alle", "All")).clicked() {
+                            self.frame_mon = None;
+                            target = None;
+                        }
+                        for (k, name) in &members {
+                            let short = name.rsplit([' ', '·']).next().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(name);
+                            let own = l.mon_frames.iter().any(|f| &f.key == k && f.frame > 0);
+                            let lab = if own { format!("{short} •") } else { short.to_string() };
+                            if ui.selectable_label(target.as_deref() == Some(k.as_str()), lab).clicked() {
+                                self.frame_mon = Some(k.clone());
+                                target = Some(k.clone());
+                            }
+                        }
+                    });
+                }
+                let mut fr = l.frame_for(target.as_deref().unwrap_or(""));
+                let before = fr.clone();
                 ui.horizontal(|ui| {
                     ui.label(t!("Breite", "Width"));
-                    ui.add(egui::DragValue::new(&mut l.frame).range(1..=2000).speed(0.5).suffix(" px"));
+                    ui.add(egui::DragValue::new(&mut fr.frame).range(1..=2000).speed(0.5).suffix(" px"));
                     ui.add_space(6.0);
-                    ui.color_edit_button_srgb(&mut l.frame_a);
-                    ui.checkbox(&mut l.frame_grad, t!("Farbverlauf", "Gradient"));
-                    if l.frame_grad {
-                        ui.color_edit_button_srgb(&mut l.frame_b);
+                    ui.color_edit_button_srgb(&mut fr.frame_a);
+                    ui.checkbox(&mut fr.frame_grad, t!("Farbverlauf", "Gradient"));
+                    if fr.frame_grad {
+                        ui.color_edit_button_srgb(&mut fr.frame_b);
                     }
                 });
-                if l.frame_grad {
+                if fr.frame_grad {
                     ui.horizontal(|ui| {
                         ui.label(t!("Richtung", "Direction"));
-                        ui.selectable_value(&mut l.frame_vert, false, t!("waagerecht", "horizontal"));
-                        ui.selectable_value(&mut l.frame_vert, true, t!("senkrecht", "vertical"));
+                        ui.selectable_value(&mut fr.frame_vert, false, t!("waagerecht", "horizontal"));
+                        ui.selectable_value(&mut fr.frame_vert, true, t!("senkrecht", "vertical"));
                     });
+                }
+                if fr != before {
+                    match &target {
+                        None => {
+                            l.frame = fr.frame;
+                            l.frame_a = fr.frame_a;
+                            l.frame_b = fr.frame_b;
+                            l.frame_grad = fr.frame_grad;
+                            l.frame_vert = fr.frame_vert;
+                            l.mon_frames.clear();
+                        }
+                        Some(k) => {
+                            fr.key = k.clone();
+                            if let Some(ex) = l.mon_frames.iter_mut().find(|m| &m.key == k) {
+                                *ex = fr;
+                            } else {
+                                l.mon_frames.push(fr);
+                            }
+                        }
+                    }
+                }
+                if per_mon && let Some(k) = target.clone() {
+                    if l.mon_frames.iter().any(|m| m.key == k) && ui.button(t!("↺ wie „Alle“", "↺ like “All”")).clicked() {
+                        l.mon_frames.retain(|m| m.key != k);
+                    }
+                    hint(ui, t!("Eigener Rahmen für diesen Monitor; „Alle“ setzt wieder alle gleich.", "Own frame for this monitor; “All” makes them equal again."));
                 }
             }
         });
@@ -3029,17 +3084,16 @@ fn to_rect(a: R, screen: Rect, k: f32) -> Rect {
 }
 
 /// Rahmenring in der Vorschau zeichnen (vier Balken zwischen `outer` und `inner`).
-fn paint_frame_preview(p: &egui::Painter, outer: Rect, inner: Rect, l: &Layer) {
+fn paint_frame_preview(p: &egui::Painter, outer: Rect, inner: Rect, a: [u8; 3], b: [u8; 3], grad: bool, vert: bool) {
     let inner = inner.intersect(outer);
     let col = |pt: Pos2| -> Color32 {
-        if !l.frame_grad {
-            let [r, g, b] = l.frame_a;
-            return Color32::from_rgb(r, g, b);
+        if !grad {
+            return Color32::from_rgb(a[0], a[1], a[2]);
         }
-        let t = if l.frame_vert { (pt.y - outer.top()) / outer.height().max(1.0) } else { (pt.x - outer.left()) / outer.width().max(1.0) };
+        let t = if vert { (pt.y - outer.top()) / outer.height().max(1.0) } else { (pt.x - outer.left()) / outer.width().max(1.0) };
         let t = t.clamp(0.0, 1.0);
         let m = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
-        Color32::from_rgb(m(l.frame_a[0], l.frame_b[0]), m(l.frame_a[1], l.frame_b[1]), m(l.frame_a[2], l.frame_b[2]))
+        Color32::from_rgb(m(a[0], b[0]), m(a[1], b[1]), m(a[2], b[2]))
     };
     let bars = [
         Rect::from_min_max(outer.left_top(), pos2(outer.right(), inner.top())),
@@ -3051,7 +3105,7 @@ fn paint_frame_preview(p: &egui::Painter, outer: Rect, inner: Rect, l: &Layer) {
         if bar.width() <= 0.0 || bar.height() <= 0.0 {
             continue;
         }
-        if !l.frame_grad {
+        if !grad {
             p.rect_filled(bar, 0.0, col(bar.left_top()));
         } else {
             let mut mesh = egui::Mesh::default();

@@ -390,7 +390,12 @@ impl Engine {
                 if cache.as_ref().is_none_or(|c| c.0 != key) {
                     *cache = Some((key, render::load(&f.path, l.turns, l.mirror)?));
                 }
-                render::draw(&mut canvas, &cache.as_ref().unwrap().1, *area, l)?;
+                let img = &cache.as_ref().unwrap().1;
+                if l.is_span() {
+                    render::draw_span(&mut canvas, img, *area, l, &l.frame_for(&m.key))?;
+                } else {
+                    render::draw(&mut canvas, img, *area, l)?;
+                }
             }
             let tmp = file.with_extension("tmp");
             write_png(&tmp, &canvas)?;
@@ -440,7 +445,12 @@ impl Engine {
                 if cache.as_ref().is_none_or(|c| c.0 != key) {
                     *cache = Some((key, render::load(&f.path, l.turns, l.mirror)?));
                 }
-                render::draw(&mut canvas, &cache.as_ref().unwrap().1, *area, l)?;
+                let img = &cache.as_ref().unwrap().1;
+                if l.is_span() {
+                    render::draw_span(&mut canvas, img, *area, l, &l.frame_for(&m.key))?;
+                } else {
+                    render::draw(&mut canvas, img, *area, l)?;
+                }
             }
             let tmp = file.with_extension("tmp");
             write_png(&tmp, &canvas)?;
