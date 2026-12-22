@@ -98,13 +98,23 @@ pub struct Layer {
     pub blur: bool,
     /// Abdunkeln 0 … 0,9 – damit Desktop-Symbole lesbar bleiben
     pub dim: f32,
+    /// Rahmen um das Bild in Pixeln (0 = keiner)
+    pub frame: u32,
+    /// Rahmenfarbe (bei Verlauf die Startfarbe)
+    pub frame_a: [u8; 3],
+    /// Zweite Farbe des Rahmenverlaufs
+    pub frame_b: [u8; 3],
+    /// Rahmen als Farbverlauf statt einer Farbe
+    pub frame_grad: bool,
+    /// Verlauf senkrecht (oben→unten) statt waagerecht
+    pub frame_vert: bool,
     /// Bereich auf dem Monitor (x, y, w, h als Anteil), z. B. eine FancyZones-Zone
     pub area: [f32; 4],
 }
 
 impl Default for Layer {
     fn default() -> Self {
-        Layer { monitor: String::new(), members: vec![], path: String::new(), folder: false, extra: vec![], interval: 0, fit: Fit::Cover, zoom: 1.0, align: [0.0; 2], turns: 0, mirror: false, blur: false, dim: 0.0, area: FULL }
+        Layer { monitor: String::new(), members: vec![], path: String::new(), folder: false, extra: vec![], interval: 0, fit: Fit::Cover, zoom: 1.0, align: [0.0; 2], turns: 0, mirror: false, blur: false, dim: 0.0, frame: 0, frame_a: [255, 255, 255], frame_b: [0, 0, 0], frame_grad: false, frame_vert: false, area: FULL }
     }
 }
 
@@ -187,6 +197,8 @@ pub struct Profile {
     pub shuffle: bool,
     /// Diashow täglich zur festen Stunde wechseln (0…23); None = nach Minuten
     pub daily: Option<u8>,
+    /// Nur auf diesem virtuellen Desktop verwenden (1-basiert); None = auf jedem
+    pub desktop: Option<u8>,
     pub setup: Vec<Monitor>,
     /// Eigene Anordnung fürs Gesamtbild; leer = wie in Windows
     pub places: Vec<Place>,
@@ -195,7 +207,7 @@ pub struct Profile {
 
 impl Default for Profile {
     fn default() -> Self {
-        Profile { name: String::new(), auto: false, when: When::Always, background: [0, 0, 0], bezel: 0, real_size: false, interval: 30, shuffle: false, daily: None, setup: vec![], places: vec![], layers: vec![] }
+        Profile { name: String::new(), auto: false, when: When::Always, background: [0, 0, 0], bezel: 0, real_size: false, interval: 30, shuffle: false, daily: None, desktop: None, setup: vec![], places: vec![], layers: vec![] }
     }
 }
 
@@ -344,11 +356,23 @@ pub fn setup_score(saved: &[Monitor], now: &[Monitor]) -> u8 {
 
 /// Passendes Profil zum Setup und Farbschema: bestes Setup zuerst, dann eine ausdrückliche
 /// Hell/Dunkel-Bindung, dann das zuletzt benutzte. None = kein Profil kennt dieses Setup.
-pub fn select_profile<'a>(all: &'a [Profile], now: &[Monitor], dark: bool, last_used: &HashMap<String, u64>) -> Option<&'a Profile> {
+pub fn select_profile<'a>(all: &'a [Profile], now: &[Monitor], dark: bool, desk: Option<u8>, last_used: &HashMap<String, u64>) -> Option<&'a Profile> {
     all.iter()
         .filter_map(|p| {
             let s = setup_score(&p.setup, now);
-            (s > 0).then(|| ((p.when.fits(dark), s, p.when != When::Always, last_used.get(&p.name).copied().unwrap_or(0)), p))
+            // Ein auf einen anderen (bekannten) Desktop gebundenes Profil kommt nicht infrage
+            let desk_ok = p.desktop.is_none() || desk.is_none() || p.desktop == desk;
+            (s > 0 && desk_ok).then(|| {
+                // Rang: genau dieser Desktop (2) vor „auf jedem“ (1) vor „gebunden, Desktop unbekannt“ (0)
+                let desk_rank = if p.desktop.is_some() && p.desktop == desk {
+                    2u8
+                } else if p.desktop.is_none() {
+                    1
+                } else {
+                    0
+                };
+                ((desk_rank, p.when.fits(dark), s, p.when != When::Always, last_used.get(&p.name).copied().unwrap_or(0)), p)
+            })
         })
         .max_by(|a, b| a.0.cmp(&b.0))
         .map(|x| x.1)
@@ -430,9 +454,9 @@ pub mod tests {
 
         let all = [prof("Büro", &office, When::Always), prof("Solo", &[a.clone()], When::Always)];
         let lu = HashMap::new();
-        assert_eq!(select_profile(&all, &[a], false, &lu).unwrap().name, "Solo");
-        assert_eq!(select_profile(&all, &moved, false, &lu).unwrap().name, "Büro");
-        assert!(select_profile(&all, &[b], false, &lu).is_none());
+        assert_eq!(select_profile(&all, &[a], false, None, &lu).unwrap().name, "Solo");
+        assert_eq!(select_profile(&all, &moved, false, None, &lu).unwrap().name, "Büro");
+        assert!(select_profile(&all, &[b], false, None, &lu).is_none());
     }
 
     #[test]
@@ -440,10 +464,24 @@ pub mod tests {
         let s = [mon("A", "1", 0, 10, 10)];
         let all = [prof("egal", &s, When::Always), prof("Nacht", &s, When::Dark), prof("egal2", &s, When::Always)];
         let lu = HashMap::from([("egal2".to_string(), 5u64)]);
-        assert_eq!(select_profile(&all, &s, true, &lu).unwrap().name, "Nacht");
-        assert_eq!(select_profile(&all, &s, false, &lu).unwrap().name, "egal2");
+        assert_eq!(select_profile(&all, &s, true, None, &lu).unwrap().name, "Nacht");
+        assert_eq!(select_profile(&all, &s, false, None, &lu).unwrap().name, "egal2");
         // gibt es nur ein Nacht-Profil, ist es auch tagsüber besser als keins
-        assert_eq!(select_profile(&all[1..2], &s, false, &lu).unwrap().name, "Nacht");
+        assert_eq!(select_profile(&all[1..2], &s, false, None, &lu).unwrap().name, "Nacht");
+    }
+
+    #[test]
+    fn virtual_desktop_binding() {
+        let s = [mon("A", "1", 0, 10, 10)];
+        let d2 = Profile { desktop: Some(2), ..prof("Zwei", &s, When::Always) };
+        let all = [prof("Immer", &s, When::Always), d2];
+        let lu = HashMap::new();
+        // Auf Desktop 2 gewinnt das daran gebundene Profil
+        assert_eq!(select_profile(&all, &s, false, Some(2), &lu).unwrap().name, "Zwei");
+        // Auf Desktop 1 kommt das an Desktop 2 gebundene nicht infrage
+        assert_eq!(select_profile(&all, &s, false, Some(1), &lu).unwrap().name, "Immer");
+        // Ohne Desktop-Information bleibt das ungebundene Profil
+        assert_eq!(select_profile(&all, &s, false, None, &lu).unwrap().name, "Immer");
     }
 
     #[test]

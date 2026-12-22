@@ -79,6 +79,8 @@ pub struct App {
     /// Von den Monitoren gemeldete Größen (vor eigenen Eingaben)
     detected: HashMap<String, f32>,
     dark: bool,
+    /// Aktueller virtueller Desktop (1-basiert); None = unbekannt
+    desk: Option<u8>,
     zones: HashMap<String, Vec<powertoys::Zone>>,
     pt: powertoys::Status,
     found: Vec<Result<Found, String>>,
@@ -180,6 +182,7 @@ impl App {
             all_mons: vec![],
             detected: HashMap::new(),
             dark: false,
+            desk: None,
             zones: HashMap::new(),
             pt: powertoys::status(),
             found: vec![],
@@ -410,7 +413,7 @@ impl App {
             return;
         }
         if self.settings.auto_profile || self.profiles.is_empty() {
-            let best = select_profile(&self.profiles, &self.monitors, self.dark, &self.settings.last_used).map(|p| p.name.clone());
+            let best = select_profile(&self.profiles, &self.monitors, self.dark, self.desk, &self.settings.last_used).map(|p| p.name.clone());
             match best {
                 Some(n) => {
                     let changed = n != self.saved.name;
@@ -484,19 +487,21 @@ impl App {
         let evs: Vec<Event> = self.rx.try_iter().collect();
         for e in evs {
             match e {
-                Event::Environment { monitors, dark } => {
+                Event::Environment { monitors, dark, desk } => {
                     self.all_mons = monitors.clone();
                     let monitors: Vec<Monitor> = monitors.into_iter().filter(|m| !self.settings.ignored.contains_key(&m.key)).collect();
                     let first = self.monitors.is_empty();
                     let setup_changed = setup_score(&self.monitors, &monitors) != 3;
                     let theme_changed = dark != self.dark;
+                    let desk_changed = desk != self.desk;
                     self.monitors = monitors;
                     self.detected = self.monitors.iter().map(|m| (m.key.clone(), m.inch)).collect();
                     for m in &mut self.monitors {
                         m.inch = self.settings.inches.get(&m.key).copied().unwrap_or(m.inch);
                     }
                     self.dark = dark;
-                    if first || setup_changed || theme_changed {
+                    self.desk = desk;
+                    if first || setup_changed || theme_changed || desk_changed {
                         self.auto_select();
                     } else {
                         // nur der Arbeitsbereich (Taskleiste) hat sich geändert
@@ -880,11 +885,19 @@ impl App {
                 {
                     self.command(Cmd::NextImage);
                 }
-                if !self.redo.is_empty() && icon_button(ui, Icon::Redo, t!("Wiederholen (Strg+Y)", "Redo (Ctrl+Y)"), 34.0).clicked() {
-                    self.do_redo();
-                }
-                if !self.undo.is_empty() && icon_button(ui, Icon::Undo, t!("Rückgängig (Strg+Z)", "Undo (Ctrl+Z)"), 34.0).clicked() {
+                let can_undo = !self.undo.is_empty();
+                let undo = danger_button(ui, Icon::Undo, t!("Rückgängig", "Undo"), can_undo).on_hover_text(if can_undo {
+                    t!("Strg + Z", "Ctrl + Z")
+                } else {
+                    t!("Nichts rückgängig zu machen", "Nothing to undo")
+                });
+                if can_undo && undo.clicked() {
                     self.do_undo();
+                }
+                if !self.redo.is_empty()
+                    && text_icon_button(ui, Icon::Redo, t!("Wiederholen", "Redo"), false).on_hover_text(t!("Strg + Y", "Ctrl + Y")).clicked()
+                {
+                    self.do_redo();
                 }
             });
         });
@@ -941,58 +954,101 @@ impl App {
             });
         });
         ui.separator();
-        for (p, l) in [(Page::General, t!("Einstellungen …", "Settings …")), (Page::PowerToys, "PowerToys …"), (Page::Updates, "Updates …"), (Page::CommandLine, t!("Befehlszeile …", "Command line …")), (Page::Diagnosis, t!("Diagnose …", "Diagnostics …"))] {
-            let l = if p == Page::Updates && self.update.is_some() { RichText::new(format!("{l}  •")).color(accent(ui)) } else { RichText::new(l) };
-            if ui.button(l).clicked() {
-                self.page = Some(p);
-                self.pt = powertoys::status();
-                if p == Page::Diagnosis {
-                    self.diagnose();
-                }
-                ui.close();
-            }
+        // PowerToys, Updates, Befehlszeile und Diagnose sind Reiter in den Einstellungen.
+        let settings_label = if self.update.is_some() {
+            RichText::new(format!("{}  •", t!("Einstellungen …", "Settings …"))).color(accent(ui))
+        } else {
+            RichText::new(t!("Einstellungen …", "Settings …"))
+        };
+        if ui.button(settings_label).on_hover_text(t!("Allgemein, PowerToys, Updates, Befehlszeile und Diagnose", "General, PowerToys, Updates, Command line and Diagnostics")).clicked() {
+            self.page = Some(Page::General);
+            self.pt = powertoys::status();
+            ui.close();
         }
         if ui.button(t!("Tastenkürzel …", "Keyboard shortcuts …")).clicked() {
             self.help = true;
             ui.close();
         }
         ui.separator();
-        self.restart_button(ui);
-        if ui.button(t!("Profilordner öffnen", "Open profile folder")).clicked() {
-            desktop::open(&self.store.dir.join("profile").to_string_lossy());
-            ui.close();
-        }
-        if ui.button(t!("Profil exportieren …", "Export profile …")).on_hover_text(t!("Profil mitsamt Bildern in einen Ordner zum Weitergeben", "Profile with its pictures into a folder to share")).clicked() {
-            self.save();
-            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                match self.store.export_profile(&self.profile, &dir) {
-                    Ok(t) => self.say(tf!("Profil exportiert nach {}", "Profile exported to {}", t.display())),
-                    Err(e) => self.status = (e, Some(false)),
-                }
+        ui.menu_button(t!("Profil", "Profile"), |ui| {
+            if ui.button(t!("Ordner öffnen", "Open folder")).clicked() {
+                desktop::open(&self.store.dir.join("profile").to_string_lossy());
+                ui.close();
             }
-            ui.close();
-        }
-        if ui.button(t!("Profil importieren …", "Import profile …")).on_hover_text(t!("Eine exportierte „profil.toml“ wählen", "Pick an exported “profil.toml”")).clicked() {
-            if let Some(f) = rfd::FileDialog::new().add_filter("profil.toml", &["toml"]).pick_file() {
-                match self.store.import_profile(&f) {
-                    Ok(mut pr) => {
-                        pr.name = self.unique_name(&pr.name);
-                        pr.auto = false;
-                        match self.store.save(&pr) {
-                            Ok(()) => {
-                                self.profiles.push(pr.clone());
-                                self.profiles.sort_by_key(|p| p.name.to_lowercase());
-                                self.open_profile(&pr.name);
-                                self.say(tf!("Profil „{}“ importiert", "Profile “{}” imported", pr.name));
-                            }
-                            Err(e) => self.status = (e, Some(false)),
-                        }
+            if ui.button(t!("Als ZIP exportieren …", "Export as ZIP …")).on_hover_text(t!("Profil mitsamt Bildern in eine ZIP-Datei zum Weitergeben", "Profile with its pictures into one ZIP file to share")).clicked() {
+                self.save();
+                if let Some(mut f) = rfd::FileDialog::new().add_filter("ZIP", &["zip"]).set_file_name(format!("{}.zip", crate::store::file_stem(&self.profile.name))).save_file() {
+                    if f.extension().is_none() {
+                        f.set_extension("zip");
                     }
-                    Err(e) => self.status = (e, Some(false)),
+                    match self.store.export_zip(&self.profile, &f) {
+                        Ok(()) => self.say(tf!("Profil exportiert nach {}", "Profile exported to {}", f.display())),
+                        Err(e) => self.status = (e, Some(false)),
+                    }
                 }
+                ui.close();
             }
-            ui.close();
-        }
+            if ui.button(t!("Importieren …", "Import …")).on_hover_text(t!("Eine ZIP-Datei oder „profil.toml“ wählen", "Pick a ZIP file or a “profil.toml”")).clicked() {
+                if let Some(f) = rfd::FileDialog::new().add_filter(t!("Profil (ZIP oder TOML)", "Profile (ZIP or TOML)"), &["zip", "toml"]).pick_file() {
+                    let res = if f.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
+                        self.store.import_zip(&f)
+                    } else {
+                        self.store.import_profile(&f)
+                    };
+                    match res {
+                        Ok(mut pr) => {
+                            pr.name = self.unique_name(&pr.name);
+                            pr.auto = false;
+                            match self.store.save(&pr) {
+                                Ok(()) => {
+                                    self.profiles.push(pr.clone());
+                                    self.profiles.sort_by_key(|p| p.name.to_lowercase());
+                                    self.open_profile(&pr.name);
+                                    self.say(tf!("Profil „{}“ importiert", "Profile “{}” imported", pr.name));
+                                }
+                                Err(e) => self.status = (e, Some(false)),
+                            }
+                        }
+                        Err(e) => self.status = (e, Some(false)),
+                    }
+                }
+                ui.close();
+            }
+        });
+        ui.menu_button(t!("Sicherung", "Backup"), |ui| {
+            if ui.button(t!("Alles sichern …", "Back up everything …")).on_hover_text(t!("Alle Profile samt Bildern und die Einstellungen in eine ZIP-Datei", "All profiles with their pictures and the settings into one ZIP file")).clicked() {
+                self.save();
+                if let Some(mut f) = rfd::FileDialog::new().add_filter("ZIP", &["zip"]).set_file_name("WandWerk-Sicherung.zip").save_file() {
+                    if f.extension().is_none() {
+                        f.set_extension("zip");
+                    }
+                    match self.store.backup_all(&f) {
+                        Ok(n) => self.say(tf!("{n} Profil(e) gesichert nach {}", "{n} profile(s) backed up to {}", f.display())),
+                        Err(e) => self.status = (e, Some(false)),
+                    }
+                }
+                ui.close();
+            }
+            if ui.button(t!("Wiederherstellen …", "Restore …")).on_hover_text(t!("Profile und Einstellungen aus einer Sicherung übernehmen", "Bring back profiles and settings from a backup")).clicked() {
+                if let Some(f) = rfd::FileDialog::new().add_filter("ZIP", &["zip"]).pick_file() {
+                    match self.store.restore_all(&f) {
+                        Ok(n) => {
+                            let (profs, _) = self.store.profiles();
+                            self.profiles = profs;
+                            self.settings = self.store.settings();
+                            if let Some(first) = self.profiles.first().map(|p| p.name.clone()) {
+                                self.open_profile(&first);
+                            }
+                            self.say(tf!("{n} Profil(e) wiederhergestellt", "{n} profile(s) restored"));
+                        }
+                        Err(e) => self.status = (e, Some(false)),
+                    }
+                }
+                ui.close();
+            }
+        });
+        ui.separator();
+        self.restart_button(ui);
         if ui.button(t!("Ursprüngliche Hintergrundbilder zurückholen", "Restore the original wallpapers")).clicked() {
             self.settings.auto_apply = false;
             self.pending = None;
@@ -1507,6 +1563,9 @@ impl App {
         let mut geo: Vec<(usize, R, R)> = vec![];
         for (i, l) in &layers {
             let Some(a) = geometry::layer_area(l, m, mons, self.profile.bezel) else { continue };
+            // Rahmen: das Bild in den inneren Bereich setzen
+            let f = l.frame as f64;
+            let af = if l.frame > 0 { R::new(a.x + f, a.y + f, (a.w - 2.0 * f).max(1.0), (a.h - 2.0 * f).max(1.0)) } else { a };
             let clip = to_rect(a, screen, scale).intersect(screen);
             let found = match self.found.get(*i) {
                 Some(Ok(f)) if l.folder => Some(f.path.clone()),
@@ -1522,13 +1581,13 @@ impl App {
             if l.backdrop()
                 && let Thumb::Ready { tex, size, .. } = self.thumb(&path, l.turns, l.mirror, true)
             {
-                paint_layer(&p.with_clip_rect(clip), tex, (size.0 as f64, size.1 as f64), a, scale, &render::behind(l), screen, Color32::from_gray(l.light()));
+                paint_layer(&p.with_clip_rect(clip), tex, (size.0 as f64, size.1 as f64), af, scale, &render::behind(l), screen, Color32::from_gray(l.light()));
             }
             match self.thumb(&path, l.turns, l.mirror, false) {
                 Thumb::Ready { tex, size, .. } => {
                     let img = (size.0 as f64, size.1 as f64);
-                    geo.push((*i, geometry::place(img, a, l), a));
-                    paint_layer(&p.with_clip_rect(clip), tex, img, a, scale, l, screen, Color32::from_gray(l.light()));
+                    geo.push((*i, geometry::place(img, af, l), af));
+                    paint_layer(&p.with_clip_rect(clip), tex, img, af, scale, l, screen, Color32::from_gray(l.light()));
                 }
                 Thumb::Loading => {
                     ui.put(Rect::from_center_size(clip.center(), Vec2::splat(26.0)), egui::Spinner::new());
@@ -1537,6 +1596,9 @@ impl App {
                     let e = e.clone();
                     note(ui, clip, &e, err_color(true));
                 }
+            }
+            if l.frame > 0 {
+                paint_frame_preview(&p.with_clip_rect(clip), to_rect(a, screen, scale), to_rect(af, screen, scale), l);
             }
         }
         if layers.is_empty() {
@@ -2023,6 +2085,31 @@ impl App {
             if matches!(l.fit, Fit::Contain | Fit::Original) {
                 ui.checkbox(&mut l.blur, t!("Ränder mit unscharfem Bild füllen", "Fill the borders with the blurred picture"));
             }
+            // Farbiger Rahmen um das Bild
+            let mut framed = l.frame > 0;
+            ui.checkbox(&mut framed, t!("Rahmen um das Bild", "Frame around the picture"));
+            if framed != (l.frame > 0) {
+                l.frame = if framed { 40 } else { 0 };
+            }
+            if l.frame > 0 {
+                ui.horizontal(|ui| {
+                    ui.label(t!("Breite", "Width"));
+                    ui.add(egui::DragValue::new(&mut l.frame).range(1..=2000).speed(0.5).suffix(" px"));
+                    ui.add_space(6.0);
+                    ui.color_edit_button_srgb(&mut l.frame_a);
+                    ui.checkbox(&mut l.frame_grad, t!("Farbverlauf", "Gradient"));
+                    if l.frame_grad {
+                        ui.color_edit_button_srgb(&mut l.frame_b);
+                    }
+                });
+                if l.frame_grad {
+                    ui.horizontal(|ui| {
+                        ui.label(t!("Richtung", "Direction"));
+                        ui.selectable_value(&mut l.frame_vert, false, t!("waagerecht", "horizontal"));
+                        ui.selectable_value(&mut l.frame_vert, true, t!("senkrecht", "vertical"));
+                    });
+                }
+            }
         });
         group(ui, t!("Position", "Position"), |ui| {
             for (n, name) in [t!("Waagerecht", "Horizontal"), t!("Senkrecht", "Vertical")].into_iter().enumerate() {
@@ -2110,10 +2197,26 @@ impl App {
     }
 
     fn profile_props(&mut self, ui: &mut Ui) {
+        let cur_desk = self.desk;
         let p = &mut self.profile;
         group(ui, t!("Automatischer Wechsel", "Automatic switching"), |ui| {
             combo(ui, t!("Dieses Profil verwenden", "Use this profile"), &mut p.when, &When::ALL, When::label);
             hint(ui, t!("Folgt dem Windows-Design – z. B. mit PowerToys Light Switch bei Sonnenuntergang.", "Follows the Windows theme – e.g. at sunset with PowerToys Light Switch."));
+            let mut bound = p.desktop.is_some();
+            ui.checkbox(&mut bound, t!("Nur auf einem bestimmten virtuellen Desktop", "Only on a certain virtual desktop"));
+            if bound != p.desktop.is_some() {
+                p.desktop = bound.then(|| p.desktop.unwrap_or_else(|| cur_desk.unwrap_or(1)));
+            }
+            if let Some(n) = p.desktop.as_mut() {
+                ui.horizontal(|ui| {
+                    ui.label(t!("Virtueller Desktop Nr.", "Virtual desktop no."));
+                    ui.add(egui::DragValue::new(n).range(1..=64).speed(0.1));
+                });
+                match cur_desk {
+                    Some(c) => hint(ui, &tf!("Windows meldet gerade Desktop {c}. WandWerk wechselt beim Umschalten automatisch das passende Profil.", "Windows currently reports desktop {c}. WandWerk switches to the matching profile automatically.")),
+                    None => hint(ui, t!("Der aktuelle virtuelle Desktop ließ sich nicht ermitteln – nur unter Windows 10/11 verfügbar.", "The current virtual desktop could not be determined – only available on Windows 10/11.")),
+                }
+            }
         });
         group(ui, t!("Diashow", "Slideshow"), |ui| {
             let mut daily = p.daily.is_some();
@@ -2666,7 +2769,7 @@ impl App {
         // Leerer Zwischenstand, damit das gelöschte Profil nicht erneut gespeichert wird
         self.saved = Profile::default();
         self.profile = Profile::default();
-        let next = select_profile(&self.profiles, &self.monitors, self.dark, &self.settings.last_used).or(self.profiles.first()).map(|p| p.name.clone());
+        let next = select_profile(&self.profiles, &self.monitors, self.dark, self.desk, &self.settings.last_used).or(self.profiles.first()).map(|p| p.name.clone());
         match next {
             Some(n) => self.open_profile(&n),
             None => {
@@ -2889,6 +2992,44 @@ fn to_r(r: Rect) -> R {
 /// Monitor-Pixel → Bildschirmposition in der Vorschau
 fn to_rect(a: R, screen: Rect, k: f32) -> Rect {
     Rect::from_min_size(screen.min + vec2(a.x as f32, a.y as f32) * k, vec2(a.w as f32, a.h as f32) * k)
+}
+
+/// Rahmenring in der Vorschau zeichnen (vier Balken zwischen `outer` und `inner`).
+fn paint_frame_preview(p: &egui::Painter, outer: Rect, inner: Rect, l: &Layer) {
+    let inner = inner.intersect(outer);
+    let col = |pt: Pos2| -> Color32 {
+        if !l.frame_grad {
+            let [r, g, b] = l.frame_a;
+            return Color32::from_rgb(r, g, b);
+        }
+        let t = if l.frame_vert { (pt.y - outer.top()) / outer.height().max(1.0) } else { (pt.x - outer.left()) / outer.width().max(1.0) };
+        let t = t.clamp(0.0, 1.0);
+        let m = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+        Color32::from_rgb(m(l.frame_a[0], l.frame_b[0]), m(l.frame_a[1], l.frame_b[1]), m(l.frame_a[2], l.frame_b[2]))
+    };
+    let bars = [
+        Rect::from_min_max(outer.left_top(), pos2(outer.right(), inner.top())),
+        Rect::from_min_max(pos2(outer.left(), inner.bottom()), outer.right_bottom()),
+        Rect::from_min_max(pos2(outer.left(), inner.top()), pos2(inner.left(), inner.bottom())),
+        Rect::from_min_max(pos2(inner.right(), inner.top()), pos2(outer.right(), inner.bottom())),
+    ];
+    for bar in bars {
+        if bar.width() <= 0.0 || bar.height() <= 0.0 {
+            continue;
+        }
+        if !l.frame_grad {
+            p.rect_filled(bar, 0.0, col(bar.left_top()));
+        } else {
+            let mut mesh = egui::Mesh::default();
+            let i0 = mesh.vertices.len() as u32;
+            for pt in [bar.left_top(), bar.right_top(), bar.right_bottom(), bar.left_bottom()] {
+                mesh.colored_vertex(pt, col(pt));
+            }
+            mesh.add_triangle(i0, i0 + 1, i0 + 2);
+            mesh.add_triangle(i0, i0 + 2, i0 + 3);
+            p.add(mesh);
+        }
+    }
 }
 
 /// Ebene mit derselben Rechnung wie im fertigen Bild zeichnen

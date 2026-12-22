@@ -4,6 +4,7 @@ use crate::i18n::Lang;
 use crate::model::Profile;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -267,6 +268,81 @@ impl Store {
         }
         Ok(pr)
     }
+
+    /// Profil als eine ZIP-Datei speichern (enthält `profil.toml` und die Bilder).
+    pub fn export_zip(&self, p: &Profile, zip_path: &Path) -> Result<(), String> {
+        let tmp = self.dir.join("export_tmp");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let folder = self.export_profile(p, &tmp)?;
+        let r = zip_dir(&folder, zip_path);
+        let _ = std::fs::remove_dir_all(&tmp);
+        r
+    }
+
+    /// Profil aus einer ZIP-Datei lesen (Bilder werden in die Ablage übernommen).
+    pub fn import_zip(&self, zip_path: &Path) -> Result<Profile, String> {
+        let tmp = self.dir.join("import_zip_tmp");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let r = (|| {
+            unzip(zip_path, &tmp)?;
+            let toml = find_file(&tmp, "profil.toml").ok_or_else(|| t!("Keine profil.toml in der ZIP-Datei", "No profil.toml in the ZIP file").to_string())?;
+            self.import_profile(&toml)
+        })();
+        let _ = std::fs::remove_dir_all(&tmp);
+        r
+    }
+
+    /// Komplett-Sicherung: alle Profile samt Bildern und die Einstellungen in eine ZIP-Datei.
+    pub fn backup_all(&self, zip_path: &Path) -> Result<usize, String> {
+        let tmp = self.dir.join("backup_tmp");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let r = (|| {
+            let (profiles, _) = self.profiles();
+            let pdir = tmp.join("profile");
+            std::fs::create_dir_all(&pdir).map_err(|e| format!("{}: {e}", pdir.display()))?;
+            for p in &profiles {
+                self.export_profile(p, &pdir)?;
+            }
+            if let Ok(s) = std::fs::read(self.dir.join("einstellungen.toml")) {
+                let _ = std::fs::write(tmp.join("einstellungen.toml"), s);
+            }
+            zip_dir(&tmp, zip_path)?;
+            Ok(profiles.len())
+        })();
+        let _ = std::fs::remove_dir_all(&tmp);
+        r
+    }
+
+    /// Sicherung wiederherstellen: Profile und Einstellungen aus der ZIP-Datei übernehmen.
+    /// Gibt die Zahl wiederhergestellter Profile zurück.
+    pub fn restore_all(&self, zip_path: &Path) -> Result<usize, String> {
+        let tmp = self.dir.join("restore_tmp");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let r = (|| {
+            unzip(zip_path, &tmp)?;
+            // Einstellungen zuerst, aber nur wenn sie lesbar sind
+            let es = tmp.join("einstellungen.toml");
+            if let Ok(t) = std::fs::read_to_string(&es)
+                && toml::from_str::<Settings>(&t).is_ok()
+            {
+                let _ = write_atomic(&self.dir.join("einstellungen.toml"), &t);
+            }
+            let mut n = 0;
+            for toml in find_all(&tmp, "profil.toml") {
+                if let Ok(pr) = self.import_profile(&toml)
+                    && self.save(&pr).is_ok()
+                {
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                return Err(t!("Keine Profile in der Sicherung gefunden", "No profiles found in the backup").to_string());
+            }
+            Ok(n)
+        })();
+        let _ = std::fs::remove_dir_all(&tmp);
+        r
+    }
 }
 
 /// Einen Ordner mit allen Bilddateien (nicht rekursiv in Unterordner) kopieren.
@@ -276,6 +352,73 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
         let p = e.path();
         if p.is_file() && let Some(name) = p.file_name() {
             let _ = std::fs::copy(&p, to.join(name));
+        }
+    }
+    Ok(())
+}
+
+/// Alle Dateien mit diesem Namen unterhalb von `dir` (rekursiv).
+fn find_all(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let mut out = vec![];
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(find_all(&p, name));
+            } else if p.file_name().is_some_and(|f| f == name) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    find_all(dir, name).into_iter().next()
+}
+
+/// Einen Ordner mitsamt Unterordnern in eine ZIP-Datei schreiben.
+fn zip_dir(src: &Path, zip_path: &Path) -> Result<(), String> {
+    let file = std::fs::File::create(zip_path).map_err(|e| format!("{}: {e}", zip_path.display()))?;
+    let mut zw = zip::ZipWriter::new(file);
+    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    fn add(zw: &mut zip::ZipWriter<std::fs::File>, base: &Path, dir: &Path, opts: zip::write::SimpleFileOptions) -> Result<(), String> {
+        for e in std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
+            let p = e.path();
+            let rel = p.strip_prefix(base).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+            if p.is_dir() {
+                zw.add_directory(format!("{rel}/"), opts).map_err(|e| e.to_string())?;
+                add(zw, base, &p, opts)?;
+            } else {
+                zw.start_file(rel, opts).map_err(|e| e.to_string())?;
+                let bytes = std::fs::read(&p).map_err(|e| e.to_string())?;
+                zw.write_all(&bytes).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+    add(&mut zw, src, src, opts)?;
+    zw.finish().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Eine ZIP-Datei nach `dest` entpacken; Pfade mit „..“ werden übersprungen.
+fn unzip(zip_path: &Path, dest: &Path) -> Result<(), String> {
+    let file = std::fs::File::open(zip_path).map_err(|e| format!("{}: {e}", zip_path.display()))?;
+    let mut ar = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    for i in 0..ar.len() {
+        let mut f = ar.by_index(i).map_err(|e| e.to_string())?;
+        let Some(name) = f.enclosed_name() else { continue };
+        let out = dest.join(name);
+        if f.is_dir() {
+            std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+        } else {
+            if let Some(par) = out.parent() {
+                std::fs::create_dir_all(par).map_err(|e| e.to_string())?;
+            }
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            std::fs::write(&out, buf).map_err(|e| format!("{}: {e}", out.display()))?;
         }
     }
     Ok(())
@@ -364,5 +507,46 @@ mod tests {
         assert_eq!(s.settings(), Settings::default());
         assert!(d.join("einstellungen.toml.defekt").exists());
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn zip_and_backup() {
+        use crate::model::Layer;
+        let d = std::env::temp_dir().join(format!("wandwerk-zip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("profile")).unwrap();
+        let s = Store { dir: d.clone(), render: d.clone() };
+        let img = d.join("foto.jpg");
+        std::fs::write(&img, b"bild").unwrap();
+        let p = Profile { name: "Reise".into(), layers: vec![Layer { path: img.display().to_string(), ..Default::default() }], ..Default::default() };
+        s.save(&p).unwrap();
+        s.save(&Profile { name: "Leer".into(), ..Default::default() }).unwrap();
+        s.save_settings(&Settings { skipped: 7, ..Default::default() }).unwrap();
+
+        // Ein Profil als ZIP und wieder einlesen
+        let zip = d.join("reise.zip");
+        s.export_zip(&p, &zip).unwrap();
+        assert!(zip.is_file());
+        let d2 = d.join("ziel");
+        std::fs::create_dir_all(d2.join("profile")).unwrap();
+        let s2 = Store { dir: d2.clone(), render: d2.clone() };
+        let pr = s2.import_zip(&zip).unwrap();
+        assert_eq!(pr.name, "Reise");
+        assert!(Path::new(&pr.layers[0].path).is_file());
+
+        // Komplett-Sicherung und Wiederherstellung in eine frische Ablage
+        let bak = d.join("alles.zip");
+        assert_eq!(s.backup_all(&bak).unwrap(), 2);
+        let d3 = d.join("wieder");
+        std::fs::create_dir_all(d3.join("profile")).unwrap();
+        let s3 = Store { dir: d3.clone(), render: d3.clone() };
+        assert_eq!(s3.restore_all(&bak).unwrap(), 2);
+        let (names, _) = s3.profiles();
+        assert_eq!(names.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Leer", "Reise"]);
+        assert_eq!(s3.settings().skipped, 7);
+        // Das Bild des wiederhergestellten Profils liegt vor
+        let reise = names.iter().find(|p| p.name == "Reise").unwrap();
+        assert!(Path::new(&reise.layers[0].path).is_file());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

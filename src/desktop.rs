@@ -547,6 +547,18 @@ mod win {
         Some(format!("{{{g:?}}}"))
     }
 
+    /// Nummer des aktuellen virtuellen Desktops (1-basiert) aus der Reihenfolge in der Registry.
+    pub fn virtual_desktop_index() -> Option<u8> {
+        let key = RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops").ok()?;
+        let cur = key.get_raw_value("CurrentVirtualDesktop").ok()?.bytes;
+        if cur.len() != 16 {
+            return None;
+        }
+        let ids = key.get_raw_value("VirtualDesktopIDs").ok()?.bytes;
+        let i = ids.chunks_exact(16).position(|c| c == &cur[..])?;
+        Some((i as u8).saturating_add(1))
+    }
+
     const ADVANCED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
     const POLICY: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
 
@@ -864,7 +876,11 @@ mod sim {
         home().join("dunkel").exists()
     }
     pub fn virtual_desktop() -> Option<String> {
-        None
+        virtual_desktop_index().map(|n| format!("sim-{n}"))
+    }
+    /// Datei `desktop`: Nummer des aktuellen virtuellen Desktops (1-basiert)
+    pub fn virtual_desktop_index() -> Option<u8> {
+        std::fs::read_to_string(home().join("desktop")).ok()?.trim().parse().ok()
     }
     pub fn autostart() -> bool {
         false

@@ -138,6 +138,25 @@ pub fn text_icon_button(ui: &mut Ui, icon: Icon, label: &str, primary: bool) -> 
     resp
 }
 
+/// Rote Schaltfläche mit Symbol und Text; ausgeschaltet wird sie grau und reagiert nicht.
+pub fn danger_button(ui: &mut Ui, icon: Icon, label: &str, enabled: bool) -> egui::Response {
+    let v = ui.visuals().clone();
+    let red = if v.dark_mode { Color32::from_rgb(0xe8, 0x4d, 0x4d) } else { Color32::from_rgb(0xc4, 0x2b, 0x1c) };
+    let fg = if enabled { Color32::WHITE } else { v.weak_text_color() };
+    let g = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(14.0), fg);
+    let size = vec2(g.size().x + 46.0, 36.0);
+    let (r, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    let (fill, stroke) = if enabled {
+        (if resp.hovered() { blend(red, Color32::WHITE, 0.12) } else { red }, Stroke::NONE)
+    } else {
+        (v.faint_bg_color, Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color))
+    };
+    ui.painter().rect(r, CornerRadius::same(6), fill, stroke, StrokeKind::Inside);
+    icons::paint(ui.painter(), Rect::from_center_size(pos2(r.left() + 21.0, r.center().y), Vec2::splat(15.0)), icon, fg);
+    ui.painter().galley(pos2(r.left() + 34.0, r.center().y - g.size().y / 2.0), g, fg);
+    resp
+}
+
 pub fn accent(ui: &Ui) -> Color32 {
     if ui.visuals().dark_mode { Color32::from_rgb(0x4c, 0xc2, 0xff) } else { Color32::from_rgb(0x00, 0x5f, 0xb8) }
 }
@@ -247,6 +266,58 @@ pub fn group<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     r.inner
 }
 
+/// Moderner Schieberegler: dünne Schiene, blau gefüllter Teil links, runder weißer Knopf mit Schatten.
+pub fn modern_slider(ui: &mut Ui, v: &mut f32, range: std::ops::RangeInclusive<f32>, log: bool) -> egui::Response {
+    let dark = ui.visuals().dark_mode;
+    let acc = accent(ui);
+    let r = 9.0; // Radius des Knopfs
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(ui.spacing().slider_width, 2.0 * r + 4.0), Sense::click_and_drag());
+    let (min, max) = (*range.start(), *range.end());
+    let lmin = min.max(1e-4).ln();
+    let lmax = max.max(1e-4).ln();
+    let to_frac = |val: f32| {
+        let f = if log { (val.max(1e-4).ln() - lmin) / (lmax - lmin) } else { (val - min) / (max - min) };
+        f.clamp(0.0, 1.0)
+    };
+    let from_frac = |f: f32| if log { (lmin + f * (lmax - lmin)).exp() } else { min + f * (max - min) };
+    let (x0, x1, cy) = (rect.left() + r, rect.right() - r, rect.center().y);
+    // Bedienung: Klicken oder Ziehen setzt den Wert anhand der Mausposition
+    if (resp.clicked() || resp.dragged())
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        let f = ((p.x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+        let nv = from_frac(f).clamp(min, max);
+        if (nv - *v).abs() > f32::EPSILON {
+            *v = nv;
+            resp.mark_changed();
+        }
+    }
+    let cx = x0 + to_frac(*v) * (x1 - x0);
+    let painter = ui.painter();
+    // Schiene (grau) über die ganze Breite
+    let rail_h = 4.0;
+    let rail = Rect::from_min_max(pos2(rect.left(), cy - rail_h / 2.0), pos2(rect.right(), cy + rail_h / 2.0));
+    let grey = if dark { Color32::from_rgb(0x55, 0x55, 0x55) } else { Color32::from_rgb(0xcf, 0xcf, 0xcf) };
+    painter.rect_filled(rail, rail_h / 2.0, grey);
+    // Gefüllter Teil links bis zum Knopf (blau)
+    let fill = Rect::from_min_max(pos2(rect.left(), cy - rail_h / 2.0), pos2(cx, cy + rail_h / 2.0));
+    painter.rect_filled(fill, rail_h / 2.0, acc);
+    // Weicher Schatten unter dem Knopf
+    painter.circle_filled(pos2(cx, cy + 1.0), r + 0.5, Color32::from_black_alpha(if dark { 90 } else { 40 }));
+    // Knopf: weiß, dünner Rand; beim Überfahren/Ziehen blauer Rand
+    let active = resp.hovered() || resp.dragged();
+    let border = if active { acc } else if dark { Color32::from_rgb(0x8a, 0x8a, 0x8a) } else { Color32::from_rgb(0xbd, 0xbd, 0xbd) };
+    painter.circle(pos2(cx, cy), r, Color32::WHITE, Stroke::new(if active { 2.0 } else { 1.0 }, border));
+    // Beim Ziehen ein kleiner blauer Kern als Rückmeldung
+    if resp.dragged() {
+        painter.circle_filled(pos2(cx, cy), r * 0.45, acc);
+    }
+    if active {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
 /// Regler mit Beschriftung, Wertfeld und Zurücksetzen-Knopf
 pub fn slider(ui: &mut Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, default: f32, log: bool) {
     ui.horizontal(|ui| {
@@ -255,7 +326,7 @@ pub fn slider(ui: &mut Ui, label: &str, v: &mut f32, range: std::ops::RangeInclu
             ui.label(label);
         });
         ui.spacing_mut().slider_width = (ui.available_width() - 108.0).max(40.0);
-        ui.add(egui::Slider::new(v, range.clone()).show_value(false).logarithmic(log));
+        modern_slider(ui, v, range.clone(), log);
         ui.add_sized([58.0, 24.0], egui::DragValue::new(v).range(range).speed(0.5).fixed_decimals(0).suffix(" %"));
         if icon_button(ui, Icon::Reset, t!("Zurücksetzen", "Reset"), 24.0).clicked() {
             *v = default;

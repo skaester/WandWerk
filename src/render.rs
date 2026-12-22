@@ -71,10 +71,21 @@ fn blit(canvas: &mut RgbaImage, img: &RgbaImage, x0: i64, y0: i64, clip: (i64, i
 
 /// Ebene auf die Leinwand eines Monitors zeichnen
 pub fn draw(canvas: &mut RgbaImage, img: &RgbaImage, area: R, l: &Layer) -> Result<(), String> {
+    // Rahmen: den Bildbereich nach innen verkleinern und den Ring ringsum füllen.
+    let f = (l.frame as f64).min(area.w / 2.0 - 1.0).min(area.h / 2.0 - 1.0).max(0.0);
+    let inner = if f > 0.0 { R::new(area.x + f, area.y + f, area.w - 2.0 * f, area.h - 2.0 * f) } else { area };
+    if l.frame > 0 {
+        paint_frame(canvas, area, inner, l);
+    }
+    draw_inner(canvas, img, inner, l)
+}
+
+/// Zeichnet das Bild in `area` (ohne Rahmen).
+fn draw_inner(canvas: &mut RgbaImage, img: &RgbaImage, area: R, l: &Layer) -> Result<(), String> {
     let screen = R::new(0.0, 0.0, canvas.width() as f64, canvas.height() as f64);
     let Some(clip) = area.intersect(screen) else { return Ok(()) };
     if l.backdrop() {
-        draw(canvas, &blurred(img), area, &behind(l))?;
+        draw_inner(canvas, &blurred(img), area, &behind(l))?;
     }
     let px = |r: R| (r.x.round() as i64, r.y.round() as i64, (r.x + r.w).round() as i64, (r.y + r.h).round() as i64);
     let c = px(clip);
@@ -114,6 +125,38 @@ pub fn draw(canvas: &mut RgbaImage, img: &RgbaImage, area: R, l: &Layer) -> Resu
 /// Ebene, mit der das unscharfe Bild hinter dem eigentlichen gezeichnet wird
 pub fn behind(l: &Layer) -> Layer {
     Layer { fit: Fit::Cover, zoom: 1.0, align: [0.0; 2], blur: false, ..l.clone() }
+}
+
+/// Farbe des Rahmens an einer Stelle – fest oder als Verlauf über `area`.
+fn frame_color(l: &Layer, x: f64, y: f64, area: R) -> Rgba<u8> {
+    if !l.frame_grad {
+        let [r, g, b] = l.frame_a;
+        return Rgba([r, g, b, 255]);
+    }
+    let t = if l.frame_vert { (y - area.y) / area.h.max(1.0) } else { (x - area.x) / area.w.max(1.0) };
+    let t = t.clamp(0.0, 1.0);
+    let mix = |a: u8, b: u8| (a as f64 + (b as f64 - a as f64) * t).round().clamp(0.0, 255.0) as u8;
+    Rgba([mix(l.frame_a[0], l.frame_b[0]), mix(l.frame_a[1], l.frame_b[1]), mix(l.frame_a[2], l.frame_b[2]), 255])
+}
+
+/// Den Rahmenring (area ohne inner) auf der Leinwand füllen.
+fn paint_frame(canvas: &mut RgbaImage, area: R, inner: R, l: &Layer) {
+    let screen = R::new(0.0, 0.0, canvas.width() as f64, canvas.height() as f64);
+    let Some(a) = area.intersect(screen) else { return };
+    let (x0, y0) = (a.x.round() as i64, a.y.round() as i64);
+    let (x1, y1) = ((a.x + a.w).round() as i64, (a.y + a.h).round() as i64);
+    let (ix0, iy0) = (inner.x.round() as i64, inner.y.round() as i64);
+    let (ix1, iy1) = ((inner.x + inner.w).round() as i64, (inner.y + inner.h).round() as i64);
+    let (cw, ch) = (canvas.width() as i64, canvas.height() as i64);
+    for y in y0.max(0)..y1.min(ch) {
+        let in_y = y >= iy0 && y < iy1;
+        for x in x0.max(0)..x1.min(cw) {
+            if in_y && x >= ix0 && x < ix1 {
+                continue; // der Bildbereich bleibt frei
+            }
+            canvas.put_pixel(x as u32, y as u32, frame_color(l, x as f64, y as f64, area));
+        }
+    }
 }
 
 /// Kleine, stark weichgezeichnete Fassung zum Hochskalieren
@@ -179,6 +222,27 @@ mod tests {
         assert!(m[0] > 60 && m[2] > 60, "{m:?}");
         draw(&mut c, &two(), R::new(0.0, 0.0, 200.0, 200.0), &Layer { dim: 0.4, ..l }).unwrap();
         assert_eq!(c.get_pixel(10, 100).0, [153, 0, 0, 255]);
+    }
+
+    #[test]
+    fn frame_around_image() {
+        // Grüner Rahmen, 20 px breit, Bild füllt den Rest
+        let green = [0, 200, 0];
+        let l = Layer { fit: Fit::Stretch, frame: 20, frame_a: green, ..Default::default() };
+        let mut c = canvas(200, 200);
+        draw(&mut c, &two(), R::new(0.0, 0.0, 200.0, 200.0), &l).unwrap();
+        // Ring ringsum grün
+        for (x, y) in [(0, 0), (199, 0), (0, 199), (199, 199), (100, 5), (5, 100)] {
+            assert_eq!(c.get_pixel(x, y).0, [0, 200, 0, 255], "Rahmen bei {x},{y}");
+        }
+        // innen das Bild (links rot, rechts blau)
+        assert_eq!(c.get_pixel(50, 100).0, [255, 0, 0, 255]);
+        assert_eq!(c.get_pixel(150, 100).0, [0, 0, 255, 255]);
+        // Waagerechter Verlauf von Schwarz nach Weiß
+        let g = Layer { frame_grad: true, frame_a: [0, 0, 0], frame_b: [255, 255, 255], ..l };
+        let mut c2 = canvas(200, 200);
+        draw(&mut c2, &two(), R::new(0.0, 0.0, 200.0, 200.0), &g).unwrap();
+        assert!(c2.get_pixel(0, 0).0[0] < 20 && c2.get_pixel(199, 0).0[0] > 235);
     }
 
     #[test]

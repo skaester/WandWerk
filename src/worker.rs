@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub enum Event {
-    Environment { monitors: Vec<Monitor>, dark: bool },
+    Environment { monitors: Vec<Monitor>, dark: bool, desk: Option<u8> },
     /// Windows-Design oder FancyZones-Zonen haben sich geändert
     Zones(Vec<(String, Vec<powertoys::Zone>)>),
     Cmd(Cmd),
@@ -64,12 +64,12 @@ pub fn watch(out: Out, store: Store) {
             }
             // Beim An-/Abstecken meldet Windows kurz Zwischenstände: erst nach zwei gleichen Messungen glauben
             let sig = desktop::signature();
-            let state = (sig.clone(), desktop::dark());
+            let state = (sig.clone(), desktop::dark(), desktop::virtual_desktop_index());
             if !sig.is_empty() && (sig == prev_sig || sent.is_none()) && sent.as_ref() != Some(&state) {
                 match desktop::monitors() {
                     Ok(m) if !m.is_empty() => {
                         mons = m.clone();
-                        out.send(Event::Environment { monitors: m, dark: state.1 });
+                        out.send(Event::Environment { monitors: m, dark: state.1, desk: state.2 });
                         sent = Some(state);
                     }
                     Ok(_) => {}
