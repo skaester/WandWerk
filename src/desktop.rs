@@ -272,11 +272,6 @@ mod win {
         Ok(())
     }
 
-    /// Hintergrund wieder einschalten: „Kein Bild“ (einfarbig) lässt SetWallpaper sonst wirkungslos
-    pub fn enable_background() -> Result<(), String> {
-        unsafe { wallpaper().and_then(|d| d.Enable(true)) }.map_err(|e| explain(&e))
-    }
-
     /// Blendet Windows Hintergrundbilder aus (Barrierefreiheit: „Hintergrundbilder entfernen“)?
     pub fn background_hidden() -> bool {
         let mut b = BOOL(0);
@@ -294,16 +289,23 @@ mod win {
         Some(wide(&b))
     }
 
-    /// Ein Bild über den ganzen Desktop setzen (klassische Schnittstelle, Modus „Strecken über alle Monitore“)
-    pub fn set_spanned(file: &Path) -> Result<(), String> {
-        let (k, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(r"Control Panel\Desktop").map_err(|e| e.to_string())?;
-        k.set_value("WallpaperStyle", &"22").and_then(|_| k.set_value("TileWallpaper", &"0")).map_err(|e| e.to_string())?;
-        let f = HSTRING::from(file.as_os_str());
-        unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(f.as_ptr() as *mut _), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) }.map_err(|e| explain(&e))
-    }
-
     pub fn is_admin() -> bool {
         unsafe { IsUserAnAdmin().as_bool() }
+    }
+
+    /// Läuft WandWerk unter einem anderen Konto als dem am Desktop angemeldeten? (eigenes, angemeldetes)
+    pub fn other_account() -> Option<(String, String)> {
+        use windows::Win32::System::RemoteDesktop::*;
+        let ask = |class| unsafe {
+            let (mut p, mut n) = (PWSTR::null(), 0);
+            WTSQuerySessionInformationW(None, WTS_CURRENT_SESSION, class, &mut p, &mut n).ok()?;
+            let s = p.to_string().unwrap_or_default();
+            WTSFreeMemory(p.0 as *mut _);
+            Some(s).filter(|s| !s.is_empty())
+        };
+        let desk = format!("{}\\{}", ask(WTSDomainName)?, ask(WTSUserName)?);
+        let own = format!("{}\\{}", std::env::var("USERDOMAIN").ok()?, std::env::var("USERNAME").ok()?);
+        (!own.eq_ignore_ascii_case(&desk)).then_some((own, desk))
     }
 
     /// WandWerk ein zweites Mal starten – mit oder ohne Administratorrechte
@@ -351,7 +353,10 @@ mod win {
             if let Some(w) = key(r"Policies\System").and_then(|k| k.get_value::<String, _>("Wallpaper").ok()).filter(|w| !w.trim().is_empty()) {
                 v.push((t!("Desktophintergrund vorgegeben", "Desktop wallpaper is prescribed").into(), format!(r"{name}\{BASE}\Policies\System: Wallpaper = {w}")));
             }
-            if key(r"Policies\ActiveDesktop").and_then(|k| k.get_value::<u32, _>("NoChangingWallPaper").ok()).is_some_and(|x| x != 0) {
+            if key(r"Policies\ActiveDesktop").and_then(|k| k.get_raw_value("NoChangingWallPaper").ok()).is_some_and(|v| {
+                // Manche Verwaltungswerkzeuge schreiben den Wert als Text statt als Zahl
+                v.to_string().trim_matches('"') != "0"
+            }) {
                 v.push((t!("Ändern des Desktophintergrunds verhindert", "Changing the desktop wallpaper is prevented").into(), format!(r"{name}\{BASE}\Policies\ActiveDesktop: NoChangingWallPaper = 1")));
             }
             if let Some(w) = key("PersonalizationCSP").and_then(|k| k.get_value::<String, _>("DesktopImagePath").or_else(|_| k.get_value("DesktopImageUrl")).ok()).filter(|w| !w.trim().is_empty()) {
@@ -368,6 +373,7 @@ mod win {
         let get = |n: &str| win.as_ref().ok().and_then(|k| k.get_value::<String, _>(n).ok()).unwrap_or_default();
         o.push(format!("Windows: {} {} (Build {})", get("EditionID"), get("DisplayVersion"), get("CurrentBuildNumber")));
         o.push(format!("Administratorrechte: {}", is_admin()));
+        o.push(other_account().map_or("Konto: wie am Desktop angemeldet".into(), |(a, b)| format!("Konto: {a}, am Desktop angemeldet: {b}")));
         let p = wallpaper_policy();
         o.push(if p.is_empty() { "Richtlinien: keine gefunden".into() } else { format!("Richtlinien:\n{}", p.iter().map(|x| format!("  {} – {}", x.0, x.1)).collect::<Vec<_>>().join("\n")) });
         let all = processes();
@@ -722,9 +728,9 @@ mod sim {
     }
 
     pub fn get_wallpaper(id: &str) -> Option<String> {
-        // Datei `leer`: Setzen je Monitor bleibt wirkungslos, nur der klassische Weg geht
+        // Datei `leer`: Setzen je Monitor bleibt wirkungslos
         if home().join("leer").exists() {
-            return Some(get_spanned().unwrap_or_default());
+            return Some(String::new());
         }
         std::fs::read_to_string(home().join(format!("desktop-{id}.txt"))).ok()
     }
@@ -738,9 +744,6 @@ mod sim {
     pub fn wallpaper_policy() -> Vec<(String, String)> {
         std::fs::read_to_string(home().join("richtlinie")).map(|t| vec![(t!("Desktophintergrund vorgegeben", "Desktop wallpaper is prescribed").into(), t.trim().to_string())]).unwrap_or_default()
     }
-    pub fn enable_background() -> Result<(), String> {
-        Ok(())
-    }
     /// Datei `ausgeblendet`
     pub fn background_hidden() -> bool {
         home().join("ausgeblendet").exists()
@@ -748,14 +751,12 @@ mod sim {
     pub fn show_background() -> Result<(), String> {
         std::fs::remove_file(home().join("ausgeblendet")).map_err(|e| e.to_string())
     }
-    pub fn get_spanned() -> Option<String> {
-        std::fs::read_to_string(home().join("gespannt.txt")).ok()
-    }
-    pub fn set_spanned(file: &Path) -> Result<(), String> {
-        std::fs::write(home().join("gespannt.txt"), file.display().to_string()).map_err(|e| e.to_string())
-    }
     pub fn is_admin() -> bool {
         home().join("admin").exists()
+    }
+    /// Datei `konto`: Name des Kontos, unter dem WandWerk angeblich läuft
+    pub fn other_account() -> Option<(String, String)> {
+        std::fs::read_to_string(home().join("konto")).ok().map(|k| (k.trim().to_string(), "SIM".into()))
     }
     pub fn start_again(_admin: bool) -> Result<(), String> {
         std::env::current_exe().and_then(|e| std::process::Command::new(e).spawn()).map(|_| ()).map_err(|e| e.to_string())

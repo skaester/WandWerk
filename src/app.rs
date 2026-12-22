@@ -106,6 +106,10 @@ pub struct App {
     manager: Option<&'static str>,
     /// Windows blendet alle Hintergrundbilder aus
     background_hidden: bool,
+    /// Windows nimmt kein Bild an (vermutlich Vorgabe der IT)
+    locked: bool,
+    /// WandWerk läuft unter einem anderen Konto als der Desktop
+    account: Option<(String, String)>,
     /// Taskleisten-Einstellung von Windows und wann sie zuletzt gelesen wurde
     taskbar: (desktop::Taskbar, Instant),
     taskbar_set: Option<Instant>,
@@ -182,6 +186,8 @@ impl App {
             diagnosis: String::new(),
             manager: None,
             background_hidden: false,
+            locked: false,
+            account: desktop::other_account(),
             update: None,
             update_busy: false,
             update_msg: String::new(),
@@ -493,6 +499,7 @@ impl App {
                 Event::Restored(n) => self.status = (tf!("Ein anderes Programm hatte das Wallpaper geändert – auf {n} Monitor(en) wiederhergestellt", "Another program had changed the wallpaper – restored on {n} monitor(s)"), Some(true)),
                 Event::Diagnosis(t) => self.diagnosis = t,
                 Event::Manager(m) => self.manager = m,
+                Event::Locked(l) => self.locked = l,
                 Event::Hidden(h) => self.background_hidden = h,
                 Event::Failed(e) => self.status = (e, Some(false)),
                 Event::Thumb { key, result } => {
@@ -610,7 +617,7 @@ impl App {
         let (l, h) = if admin {
             (t!("Ohne Administratorrechte neu starten", "Restart without administrator rights"), t!("WandWerk läuft gerade als Administrator. Bilder aus dem Explorer lassen sich dann oft nicht ins Fenster ziehen.", "WandWerk is running as administrator. Pictures often cannot be dragged in from Explorer then."))
         } else {
-            (t!("Als Administrator neu starten", "Restart as administrator"), t!("Windows fragt nach deiner Zustimmung. Gilt bis zum nächsten Start; Bilder lassen sich dann oft nicht aus dem Explorer ins Fenster ziehen.", "Windows asks for your consent. Applies until the next start; pictures often cannot be dragged in from Explorer then."))
+            (t!("Als Administrator neu starten", "Restart as administrator"), t!("Hilft beim Wallpaper normalerweise nicht. Gilt bis zum nächsten Start; Bilder lassen sich dann oft nicht aus dem Explorer ins Fenster ziehen.", "Normally does not help with the wallpaper. Applies until the next start; pictures often cannot be dragged in from Explorer then."))
         };
         if ui.button(l).on_hover_text(h).clicked() {
             ui.close();
@@ -1068,12 +1075,16 @@ impl App {
         if score == 0 && !self.monitors.is_empty() {
             self.foreign_setup(ui);
         }
-        if !self.policy.is_empty() {
+        if self.account.is_some() {
+            self.account_banner(ui);
+        } else if !self.policy.is_empty() {
             self.policy_banner(ui);
         } else if let Some(m) = self.manager {
             self.manager_banner(ui, m);
         } else if self.background_hidden {
             self.hidden_banner(ui);
+        } else if self.locked {
+            self.locked_banner(ui);
         }
         let all = ui.available_rect_before_wrap();
         self.span_rect = Rect::from_min_max(pos2(all.left(), all.bottom() - 46.0), all.max);
@@ -2008,10 +2019,41 @@ impl App {
     /// Hinweis über den Monitoren, wenn die IT das Wallpaper regelt
     fn policy_banner(&mut self, ui: &mut Ui) {
         let names: Vec<&str> = self.policy.iter().map(|p| p.0.as_str()).collect();
-        let text = tf!("Auf diesem PC regelt eine Richtlinie deiner IT das Wallpaper ({}). WandWerk kann es dann nicht oder nicht dauerhaft ändern, auch nicht mit Administratorrechten. Eine Ausnahme kann nur deine IT einrichten.", "On this PC a policy of your IT controls the wallpaper ({}). WandWerk may then be unable to change it, even with administrator rights. Only your IT can make an exception.", names.join(", "));
+        let text = tf!("Auf diesem PC regelt eine Richtlinie deiner IT das Wallpaper ({}). WandWerk ändert es deshalb nicht; Administratorrechte helfen nicht. Eine Ausnahme kann nur deine IT einrichten.", "On this PC a policy of your IT controls the wallpaper ({}). WandWerk therefore does not change it; administrator rights do not help. Only your IT can make an exception.", names.join(", "));
         egui::Frame::new().fill(surface(ui)).stroke(Stroke::new(1.0, err_color(ui.visuals().dark_mode))).corner_radius(8.0).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(text);
+            if ui.button(t!("Diagnose …", "Diagnostics …")).clicked() {
+                self.page = Some(Page::Diagnosis);
+                self.diagnose();
+            }
+        });
+    }
+
+    /// Rahmen für Hinweise über den Monitoren
+    fn notice(ui: &mut Ui, title: &str, text: &str, buttons: impl FnOnce(&mut Ui)) {
+        egui::Frame::new().fill(surface(ui)).stroke(Stroke::new(1.0, err_color(ui.visuals().dark_mode))).corner_radius(8.0).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(title).font(FontId::new(14.0, semi())));
+            ui.label(text);
+            ui.horizontal(buttons);
+        });
+    }
+
+    fn account_banner(&mut self, ui: &mut Ui) {
+        let Some((own, desk)) = self.account.clone() else { return };
+        let text = tf!("WandWerk läuft als {}, am Desktop angemeldet ist {}. Das Wallpaper gehört zum Konto: WandWerk würde das falsche ändern und tut deshalb nichts.", "WandWerk runs as {}, but {} is signed in at the desktop. The wallpaper belongs to the account: WandWerk would change the wrong one and therefore does nothing.", own, desk);
+        Self::notice(ui, t!("Falsches Benutzerkonto", "Wrong user account"), &text, |ui| self.restart_button(ui));
+    }
+
+    fn locked_banner(&mut self, ui: &mut Ui) {
+        Self::notice(ui, t!("Windows lässt das Wallpaper nicht ändern", "Windows does not let the wallpaper be changed"), t!("Meist ist das eine Vorgabe deiner Organisation. Prüfe es in den Windows-Einstellungen: Steht dort „Einige dieser Einstellungen werden von Ihrer Organisation verwaltet“, kann nur deine IT das Wallpaper freigeben, auch Administratorrechte helfen nicht.", "Usually this is a policy of your organization. Check the Windows settings: if they say “Some of these settings are managed by your organization”, only your IT can allow the wallpaper; administrator rights do not help."), |ui| {
+            if ui.button(t!("Windows-Einstellungen …", "Windows settings …")).clicked() {
+                desktop::open("ms-settings:personalization-background");
+            }
+            if ui.button(t!("Erneut anwenden", "Apply again")).clicked() {
+                self.send_job(true, true);
+            }
             if ui.button(t!("Diagnose …", "Diagnostics …")).clicked() {
                 self.page = Some(Page::Diagnosis);
                 self.diagnose();
