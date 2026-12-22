@@ -222,17 +222,13 @@ impl Engine {
             self.stop(j, tf!("Nichts geändert: WandWerk läuft als {}, am Desktop angemeldet ist {}", "Nothing changed: WandWerk runs as {}, but {} is signed in at the desktop", own, desk));
             return;
         }
-        // Auf Wunsch die im eigenen Konto (HKCU) gesetzte Sperre aufheben und klassisch setzen
+        // Nur eine Sperre allein im eigenen Konto (HKCU) darf WandWerk auf Wunsch übergehen; set_spanned entsperrt und berichtet.
+        // Maschinenweite (HKLM) oder vorgegebene Sperren bleiben hart gestoppt.
         let mut spanning = false;
-        if j.override_lock {
-            if desktop::removable_lock() && let Err(e) = desktop::clear_user_wallpaper_lock() {
-                self.stop(j, tf!("Sperre ließ sich nicht aufheben: {e}", "Could not lift the lock: {e}"));
-                return;
-            }
+        let pol = desktop::wallpaper_policy();
+        if j.override_lock && (pol.is_empty() || desktop::removable_lock()) {
             spanning = true;
-        }
-        // Verbleibende Sperre (maschinenweit/HKLM oder vorgegeben) kann WandWerk nicht umgehen
-        if let Some(p) = desktop::wallpaper_policy().first() {
+        } else if let Some(p) = pol.first() {
             self.stop(j, tf!("Nichts geändert: Sperre des Hintergrundbilds ({})", "Nothing changed: wallpaper is locked ({})", p.0));
             return;
         }
@@ -342,15 +338,20 @@ impl Engine {
             write_png(&tmp, &compose(&tiles, j.profile.background)?)?;
             std::fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
         }
+        let unlock = desktop::clear_user_wallpaper_lock();
         let set = desktop::set_spanned(&file);
         std::thread::sleep(Duration::from_millis(700));
         let now = desktop::get_spanned().unwrap_or_default();
         let per: Vec<String> = j.monitors.iter().map(|m| desktop::get_wallpaper(&m.id).unwrap_or_default()).collect();
-        trace(format!("Klassisch: setzen={} · gespannt={now} · je Monitor: {} · Sperre noch da: {}", set.as_ref().map_or_else(|e| e.clone(), |_| "ok".into()), per.join(" | "), desktop::removable_lock()));
-        set?;
+        let still = desktop::removable_lock();
+        trace(format!("Entsperren={} · setzen={} · gespannt={now} · je Monitor: {} · Sperre noch da: {still}", unlock.as_ref().map_or_else(|e| e.clone(), |_| "ok".into()), set.as_ref().map_or_else(|e| e.clone(), |_| "ok".into()), per.join(" | ")));
+        if let Err(e) = set {
+            self.spanned = None;
+            return Err(if still { tf!("{e} – Windows lässt die Sperre nicht entfernen, vermutlich eine echte Richtlinie deiner IT", "{e} – Windows will not let the lock be removed, probably a real policy of your IT") } else { e });
+        }
         if !now.eq_ignore_ascii_case(&file.to_string_lossy()) {
             self.spanned = None;
-            return Err(t!("Windows hat das Bild trotz klassischem Weg nicht übernommen – vermutlich eine echte Richtlinie", "Windows did not accept the picture even the classic way – probably a real policy").into());
+            return Err(t!("Windows hat das Bild trotz klassischem Weg nicht übernommen", "Windows did not accept the picture even the classic way").into());
         }
         self.spanned = Some(file);
         Ok(if restore { Done::Restored } else { Done::Set })

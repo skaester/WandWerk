@@ -322,15 +322,30 @@ mod win {
         locked(HKEY_CURRENT_USER) && !locked(HKEY_LOCAL_MACHINE) && !prescribed(HKEY_CURRENT_USER) && !prescribed(HKEY_LOCAL_MACHINE)
     }
 
-    /// Nur im eigenen Konto (HKCU): den Wert löschen, der das Ändern des Hintergrundbilds verhindert
+    /// Nur im eigenen Konto (HKCU): die Sperre abschalten – erst auf 0 setzen, dann entfernen – und prüfen, ob es wirkte
     pub fn clear_user_wallpaper_lock() -> Result<(), String> {
         const BASE: &str = r"Software\Microsoft\Windows\CurrentVersion";
+        let mut errs = vec![];
         for sub in [r"Policies\ActiveDesktop", r"Policies\System"] {
-            if let Ok(k) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(format!(r"{BASE}\{sub}"), KEY_SET_VALUE) {
-                let _ = k.delete_value("NoChangingWallPaper");
+            match RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(format!(r"{BASE}\{sub}"), KEY_SET_VALUE | KEY_QUERY_VALUE) {
+                Ok(k) => {
+                    // Erst abschalten (Wert 0), dann ganz entfernen – je nachdem, was Windows zulässt
+                    let _ = k.set_value("NoChangingWallPaper", &0u32);
+                    let _ = k.delete_value("NoChangingWallPaper");
+                }
+                // Schlüssel gibt es nicht (Fehler 2) – in Ordnung
+                Err(e) if e.raw_os_error() == Some(2) => {}
+                Err(e) => errs.push(format!("{sub}: {e}")),
             }
         }
-        Ok(())
+        // Es zählt nur, ob die Sperre jetzt wirklich aus ist
+        if !removable_lock() {
+            Ok(())
+        } else if errs.is_empty() {
+            Err(t!("Windows erlaubt das Entfernen der Sperre nicht", "Windows does not allow removing the lock").into())
+        } else {
+            Err(errs.join("; "))
+        }
     }
 
     pub fn is_admin() -> bool {
