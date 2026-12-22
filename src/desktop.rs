@@ -770,6 +770,13 @@ mod win {
         }
     }
 
+    /// Datei im Explorer anzeigen und markieren (zum Weitergeben).
+    pub fn reveal(path: &str) {
+        unsafe {
+            ShellExecuteW(None, windows::core::w!("open"), windows::core::w!("explorer.exe"), &HSTRING::from(format!("/select,\"{path}\"")), None, SW_SHOWNORMAL);
+        }
+    }
+
     pub fn message_box(title: &str, text: &str) {
         unsafe {
             MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(title), MB_OK | MB_ICONINFORMATION);
@@ -918,6 +925,9 @@ mod sim {
     }
     pub fn open(target: &str) {
         println!("open {target}");
+    }
+    pub fn reveal(path: &str) {
+        println!("reveal {path}");
     }
     pub fn message_box(title: &str, text: &str) {
         println!("{title}\n{text}");

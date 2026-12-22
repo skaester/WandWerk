@@ -83,11 +83,15 @@ pub struct MonFrame {
     pub frame_b: [u8; 3],
     pub frame_grad: bool,
     pub frame_vert: bool,
+    /// Eckenradius des Rahmens in Pixeln (0 = eckig)
+    pub round: u32,
+    /// Schlagschatten/Innenrand zwischen Rahmen und Bild in Pixeln (0 = aus)
+    pub shadow: u32,
 }
 
 impl Default for MonFrame {
     fn default() -> Self {
-        MonFrame { key: String::new(), frame: 0, frame_a: [255, 255, 255], frame_b: [0, 0, 0], frame_grad: false, frame_vert: false }
+        MonFrame { key: String::new(), frame: 0, frame_a: [255, 255, 255], frame_b: [0, 0, 0], frame_grad: false, frame_vert: false, round: 0, shadow: 0 }
     }
 }
 
@@ -127,6 +131,10 @@ pub struct Layer {
     pub frame_grad: bool,
     /// Verlauf senkrecht (oben→unten) statt waagerecht
     pub frame_vert: bool,
+    /// Eckenradius des Rahmens in Pixeln (0 = eckig)
+    pub frame_round: u32,
+    /// Schlagschatten/Innenrand zwischen Rahmen und Bild in Pixeln (0 = aus)
+    pub frame_shadow: u32,
     /// Nur Gesamtbild: eigener Rahmen je Monitor (ohne Eintrag gilt der Rahmen oben)
     pub mon_frames: Vec<MonFrame>,
     /// Bereich auf dem Monitor (x, y, w, h als Anteil), z. B. eine FancyZones-Zone
@@ -135,7 +143,7 @@ pub struct Layer {
 
 impl Default for Layer {
     fn default() -> Self {
-        Layer { monitor: String::new(), members: vec![], path: String::new(), folder: false, extra: vec![], interval: 0, fit: Fit::Cover, zoom: 1.0, align: [0.0; 2], turns: 0, mirror: false, blur: false, dim: 0.0, frame: 0, frame_a: [255, 255, 255], frame_b: [0, 0, 0], frame_grad: false, frame_vert: false, mon_frames: vec![], area: FULL }
+        Layer { monitor: String::new(), members: vec![], path: String::new(), folder: false, extra: vec![], interval: 0, fit: Fit::Cover, zoom: 1.0, align: [0.0; 2], turns: 0, mirror: false, blur: false, dim: 0.0, frame: 0, frame_a: [255, 255, 255], frame_b: [0, 0, 0], frame_grad: false, frame_vert: false, frame_round: 0, frame_shadow: 0, mon_frames: vec![], area: FULL }
     }
 }
 
@@ -158,7 +166,7 @@ impl Layer {
         {
             return mf.clone();
         }
-        MonFrame { key: key.into(), frame: self.frame, frame_a: self.frame_a, frame_b: self.frame_b, frame_grad: self.frame_grad, frame_vert: self.frame_vert }
+        MonFrame { key: key.into(), frame: self.frame, frame_a: self.frame_a, frame_b: self.frame_b, frame_grad: self.frame_grad, frame_vert: self.frame_vert, round: self.frame_round, shadow: self.frame_shadow }
     }
     pub fn is_full(&self) -> bool {
         self.area == FULL
@@ -619,4 +627,6 @@ pub mod tests {
         let t = toml::to_string_pretty(&p).unwrap();
         assert_eq!(toml::from_str::<Profile>(&t).unwrap(), p);
     }
+
+
 }

@@ -27,6 +27,8 @@ enum Sel {
 enum Drag {
     Library(usize),
     Layer(usize),
+    /// Bild direkt über seinen Pfad (z. B. aus dem Favoriten-Ordner)
+    Path(PathBuf),
 }
 
 /// Ziel beim Ablegen
@@ -146,6 +148,13 @@ pub struct App {
     arranging: bool,
     /// Beim Gesamtbild: welcher Monitor im Rahmen-Abschnitt gerade bearbeitet wird (None = alle)
     frame_mon: Option<String>,
+    /// Bilder aus dem Favoriten-Ordner (zwischengespeichert) und wofür zuletzt eingelesen
+    fav_imgs: Vec<PathBuf>,
+    fav_scanned: String,
+    /// Monitor, der gerade in Echtgröße angezeigt wird
+    big_preview: Option<String>,
+    /// Erststart-Hilfe anzeigen
+    intro: bool,
     moving: Option<Moving>,
     /// Maßstab und Bildschirmposition des Punkts (0, 0) der Anordnung
     view: (f32, Pos2),
@@ -231,6 +240,10 @@ impl App {
             span_rect: Rect::NOTHING,
             arranging: false,
             frame_mon: None,
+            fav_imgs: vec![],
+            fav_scanned: String::new(),
+            big_preview: None,
+            intro: !settings.seen_intro,
             moving: None,
             view: (1.0, Pos2::ZERO),
             identify: None,
@@ -971,14 +984,17 @@ impl App {
                 desktop::open(&self.store.dir.join("profile").to_string_lossy());
                 ui.close();
             }
-            if ui.button(t!("Als ZIP exportieren …", "Export as ZIP …")).on_hover_text(t!("Profil mitsamt Bildern in eine ZIP-Datei zum Weitergeben", "Profile with its pictures into one ZIP file to share")).clicked() {
+            if ui.button(t!("Teilen (als ZIP) …", "Share (as ZIP) …")).on_hover_text(t!("Profil mitsamt Bildern in eine ZIP-Datei zum Weitergeben", "Profile with its pictures into one ZIP file to share")).clicked() {
                 self.save();
                 if let Some(mut f) = rfd::FileDialog::new().add_filter("ZIP", &["zip"]).set_file_name(format!("{}.zip", crate::store::file_stem(&self.profile.name))).save_file() {
                     if f.extension().is_none() {
                         f.set_extension("zip");
                     }
                     match self.store.export_zip(&self.profile, &f) {
-                        Ok(()) => self.say(tf!("Profil exportiert nach {}", "Profile exported to {}", f.display())),
+                        Ok(()) => {
+                            desktop::reveal(&f.to_string_lossy());
+                            self.say(tf!("Profil als ZIP gespeichert: {}", "Profile saved as ZIP: {}", f.display()));
+                        }
                         Err(e) => self.status = (e, Some(false)),
                     }
                 }
@@ -1060,6 +1076,24 @@ impl App {
 
     // ---------- Bilder (links) ----------
 
+    /// Bilder des Favoriten-Ordners einlesen, wenn sich der Ordner geändert hat.
+    fn rescan_favs(&mut self) {
+        if self.fav_scanned == self.settings.fav_dir {
+            return;
+        }
+        self.fav_scanned = self.settings.fav_dir.clone();
+        self.fav_imgs.clear();
+        if self.settings.fav_dir.is_empty() {
+            return;
+        }
+        if let Ok(rd) = std::fs::read_dir(&self.settings.fav_dir) {
+            let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| render::is_image(p)).collect();
+            v.sort_by_key(|p| p.file_name().unwrap_or_default().to_string_lossy().to_lowercase());
+            v.truncate(200);
+            self.fav_imgs = v;
+        }
+    }
+
     fn library(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.label(RichText::new(t!("Bilder", "Pictures")).weak());
@@ -1076,9 +1110,11 @@ impl App {
             ui.add_space(4.0);
             ui.add(egui::TextEdit::singleline(&mut self.lib_search).desired_width(f32::INFINITY).hint_text(t!("Suchen …", "Search …")));
         }
+        self.rescan_favs();
         ui.add_space(4.0);
         let mut remove = None;
         let mut togglefav = None;
+        let favs = self.fav_imgs.clone();
         let q = self.lib_search.trim().to_lowercase();
         let mut order: Vec<usize> = (0..self.settings.library.len())
             .filter(|&i| q.is_empty() || Path::new(&self.settings.library[i].path).file_name().unwrap_or_default().to_string_lossy().to_lowercase().contains(&q))
@@ -1088,6 +1124,52 @@ impl App {
             (!it.fav, std::cmp::Reverse(it.used), i)
         });
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            if !favs.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(t!("★ Favoriten-Ordner", "★ Favourites folder")).weak().small());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button(ui, Icon::Open, t!("Ordner öffnen", "Open folder"), 20.0).clicked() {
+                            desktop::open(&self.settings.fav_dir);
+                        }
+                    });
+                });
+                for p in &favs {
+                    let w = ui.available_width() - 4.0;
+                    let (r, resp) = ui.allocate_exact_size(vec2(w, 112.0), Sense::click_and_drag());
+                    if ui.is_rect_visible(r) {
+                        let v = ui.visuals().clone();
+                        let hot = resp.hovered() || resp.dragged();
+                        ui.painter().rect(r, 8.0, surface(ui), Stroke::new(1.0, if hot { accent(ui) } else { v.widgets.noninteractive.bg_stroke.color }), StrokeKind::Inside);
+                        let pic = Rect::from_min_max(r.min + vec2(5.0, 5.0), pos2(r.right() - 5.0, r.bottom() - 24.0));
+                        if let Thumb::Ready { tex, size, .. } = self.thumb(p, 0, false, false) {
+                            paint_layer(&ui.painter().with_clip_rect(pic.intersect(ui.clip_rect())), tex, (size.0 as f64, size.1 as f64), to_r(pic), 1.0, &Layer::default(), pic, Color32::WHITE);
+                        } else {
+                            ui.put(Rect::from_center_size(pic.center(), Vec2::splat(20.0)), egui::Spinner::new());
+                        }
+                        let name = p.file_name().unwrap_or_default().to_string_lossy();
+                        text_in(ui, Rect::from_min_max(pos2(r.left() + 8.0, r.bottom() - 22.0), pos2(r.right() - 8.0, r.bottom() - 4.0)), &name, 12.0, v.text_color());
+                        resp.dnd_set_drag_payload(Drag::Path(p.clone()));
+                        if let Some(tgt) = self.selected_target() {
+                            resp.context_menu(|ui| {
+                                if ui.button(t!("Auf die Auswahl legen", "Place on the selection")).clicked() {
+                                    self.put(vec![(p.clone(), false)], Some(tgt.clone()));
+                                }
+                                if ui.button(t!("Über alle Monitore spannen", "Span across all monitors")).clicked() {
+                                    self.put(vec![(p.clone(), false)], Some(Drop::Span));
+                                }
+                            });
+                        }
+                        if resp.on_hover_cursor(CursorIcon::Grab).double_clicked() {
+                            match self.selected_target() {
+                                Some(t) => self.put(vec![(p.clone(), false)], Some(t)),
+                                None => self.say(t!("Erst einen Monitor anklicken", "Click a monitor first")),
+                            }
+                        }
+                    }
+                }
+                ui.add_space(6.0);
+                ui.separator();
+            }
             for i in order {
                 let it = self.settings.library[i].clone();
                 let w = ui.available_width() - 4.0;
@@ -1545,14 +1627,11 @@ impl App {
         }
     }
 
-    fn monitor_ui(&mut self, ui: &mut Ui, m: &Monitor, mons: &[Monitor], screen: Rect, nr: usize) {
+    /// Hintergrund, Bildebenen und Rahmen eines Monitors in `screen` zeichnen.
+    /// Gibt die Lage der Bilder zurück (für Interaktion). `empty_hint`: Platzhalter bei leerem Monitor.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_monitor_content(&mut self, ui: &mut Ui, p: &egui::Painter, m: &Monitor, mons: &[Monitor], screen: Rect, scale: f32, empty_hint: bool) -> Vec<(usize, R, R)> {
         let v = ui.visuals().clone();
-        let id = Id::unique(("monitor", &m.key));
-        let resp = ui.interact(screen, id, Sense::click_and_drag());
-        let scale = screen.width() / m.w as f32;
-        let p = ui.painter().clone();
-        // Gehäuse
-        p.rect_filled(screen.expand(4.0), 6.0, if v.dark_mode { Color32::from_rgb(0x0c, 0x0c, 0x0c) } else { Color32::from_rgb(0x3a, 0x3a, 0x3a) });
         let layers: Vec<(usize, Layer)> = self.profile.layers.iter().cloned().enumerate().filter(|(_, l)| l.covers(&m.key)).collect();
         let b = self.profile.background;
         p.rect_filled(screen, 2.0, if layers.is_empty() { blend(v.panel_fill, v.text_color(), 0.08) } else { Color32::from_rgb(b[0], b[1], b[2]) });
@@ -1603,18 +1682,30 @@ impl App {
             if span {
                 if mf.frame > 0 {
                     let inner = screen.shrink(mf.frame as f32 * scale);
-                    paint_frame_preview(&p.with_clip_rect(clip.intersect(screen)), screen, inner, mf.frame_a, mf.frame_b, mf.frame_grad, mf.frame_vert);
+                    paint_frame_preview(&p.with_clip_rect(clip.intersect(screen)), screen, inner, mf.frame_a, mf.frame_b, mf.frame_grad, mf.frame_vert, mf.round as f32 * scale, mf.shadow as f32 * scale);
                 }
             } else if l.frame > 0 {
-                paint_frame_preview(&p.with_clip_rect(clip), to_rect(a, screen, scale), to_rect(af, screen, scale), l.frame_a, l.frame_b, l.frame_grad, l.frame_vert);
+                paint_frame_preview(&p.with_clip_rect(clip), to_rect(a, screen, scale), to_rect(af, screen, scale), l.frame_a, l.frame_b, l.frame_grad, l.frame_vert, l.frame_round as f32 * scale, l.frame_shadow as f32 * scale);
             }
         }
-        if layers.is_empty() {
+        if empty_hint && layers.is_empty() {
             let c = screen.center();
-            icons::paint(&p, Rect::from_center_size(c - vec2(0.0, 18.0), Vec2::splat(28.0)), Icon::Picture, v.weak_text_color());
+            icons::paint(p, Rect::from_center_size(c - vec2(0.0, 18.0), Vec2::splat(28.0)), Icon::Picture, v.weak_text_color());
             let g = p.layout(t!("Bild hierher ziehen", "Drag a picture here").into(), FontId::proportional(13.0), v.weak_text_color(), screen.width() - 12.0);
             p.galley(c + vec2(-g.size().x / 2.0, 6.0), g, v.weak_text_color());
         }
+        geo
+    }
+
+    fn monitor_ui(&mut self, ui: &mut Ui, m: &Monitor, mons: &[Monitor], screen: Rect, nr: usize) {
+        let v = ui.visuals().clone();
+        let id = Id::unique(("monitor", &m.key));
+        let resp = ui.interact(screen, id, Sense::click_and_drag());
+        let scale = screen.width() / m.w as f32;
+        let p = ui.painter().clone();
+        // Gehäuse
+        p.rect_filled(screen.expand(4.0), 6.0, if v.dark_mode { Color32::from_rgb(0x0c, 0x0c, 0x0c) } else { Color32::from_rgb(0x3a, 0x3a, 0x3a) });
+        let geo = self.paint_monitor_content(ui, &p, m, mons, screen, scale, true);
         if self.show_zones() {
             for (n, z) in self.zones.get(&m.key).into_iter().flatten().enumerate() {
                 let r = Rect::from_min_size(screen.min + vec2(z[0], z[1]) * screen.size(), vec2(z[2], z[3]) * screen.size());
@@ -1667,7 +1758,7 @@ impl App {
             l.align = geometry::drag(l.align, dst, a, (d.x as f64, d.y as f64));
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         } else if resp.hovered() && !moving_layer {
-            if !layers.is_empty() {
+            if self.profile.layers.iter().any(|l| l.covers(&m.key)) {
                 ui.ctx().set_cursor_icon(CursorIcon::Grab);
             }
             let s = ui.input(|i| i.smooth_scroll_delta().y);
@@ -1732,6 +1823,10 @@ impl App {
         }
         if ui.button(t!("Ordner als Diashow wählen …", "Choose folder as slideshow …")).clicked() {
             self.pick(true, target);
+        }
+        if ui.button(t!("In Echtgröße ansehen", "View at real size")).on_hover_text(t!("Zeigt diesen Monitor groß, wie das Bild wirklich aussieht", "Shows this monitor large, how the picture really looks")).clicked() {
+            self.big_preview = Some(key.to_string());
+            ui.close();
         }
         if let Sel::Layer(i) = self.sel
             && i < self.profile.layers.len()
@@ -1884,6 +1979,7 @@ impl App {
         let name = match &*d {
             Drag::Library(i) => self.settings.library.get(*i).map(|l| Path::new(&l.path).file_name().unwrap_or_default().to_string_lossy().into_owned()),
             Drag::Layer(i) => self.profile.layers.get(*i).map(|l| l.file_name()),
+            Drag::Path(p) => Some(p.file_name().unwrap_or_default().to_string_lossy().into_owned()),
         }
         .unwrap_or_default();
         let g = p.layout_no_wrap(name, FontId::proportional(13.0), ui.visuals().strong_text_color());
@@ -1901,6 +1997,10 @@ impl App {
                 }
                 Drag::Layer(i) if *i < self.profile.layers.len() => self.move_layer(*i, t),
                 Drag::Layer(_) => {}
+                Drag::Path(p) => {
+                    let folder = p.is_dir();
+                    self.put(vec![(p.clone(), folder)], Some(t));
+                }
             }
         }
     }
@@ -2153,6 +2253,13 @@ impl App {
                         ui.selectable_value(&mut fr.frame_vert, true, t!("senkrecht", "vertical"));
                     });
                 }
+                ui.horizontal(|ui| {
+                    ui.label(t!("Ecken", "Corners"));
+                    ui.add(egui::DragValue::new(&mut fr.round).range(0..=2000).speed(0.5).suffix(" px"));
+                    ui.add_space(10.0);
+                    ui.label(t!("Schatten", "Shadow"));
+                    ui.add(egui::DragValue::new(&mut fr.shadow).range(0..=400).speed(0.5).suffix(" px"));
+                });
                 if fr != before {
                     match &target {
                         None => {
@@ -2161,6 +2268,8 @@ impl App {
                             l.frame_b = fr.frame_b;
                             l.frame_grad = fr.frame_grad;
                             l.frame_vert = fr.frame_vert;
+                            l.frame_round = fr.round;
+                            l.frame_shadow = fr.shadow;
                             l.mon_frames.clear();
                         }
                         Some(k) => {
@@ -2335,6 +2444,89 @@ impl App {
     }
 
     // ---------- Einstellungen und Dialoge ----------
+
+    /// Monitor in Echtgröße (maßstäblich) in einem großen Fenster zeigen.
+    fn big_preview_window(&mut self, ctx: &egui::Context) {
+        let Some(key) = self.big_preview.clone() else { return };
+        let mons = self.monitors.clone();
+        let Some(m) = mons.iter().find(|x| x.key == key).cloned() else {
+            self.big_preview = None;
+            return;
+        };
+        let mut open = true;
+        egui::Window::new(tf!("Echtgröße – {}", "Real size – {}", m.name))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                let (maxw, maxh) = (1120.0_f32, 640.0_f32);
+                let ar = m.w as f32 / m.h as f32;
+                let (mut w, mut h) = (maxw, maxw / ar);
+                if h > maxh {
+                    h = maxh;
+                    w = maxh * ar;
+                }
+                let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                let p = ui.painter().clone();
+                let scale = rect.width() / m.w as f32;
+                p.rect_filled(rect.expand(4.0), 6.0, Color32::from_rgb(0x0c, 0x0c, 0x0c));
+                self.paint_monitor_content(ui, &p, &m, &mons, rect, scale, false);
+                ui.add_space(6.0);
+                let info = tf!("Maßstäblich · echte Auflösung {}×{}", "To scale · real resolution {}×{}", m.w, m.h);
+                hint(ui, &info);
+            });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            open = false;
+        }
+        if !open {
+            self.big_preview = None;
+        }
+    }
+
+    /// Kurze Einführung beim ersten Start.
+    fn intro_window(&mut self, ctx: &egui::Context) {
+        if !self.intro {
+            return;
+        }
+        let mut open = true;
+        let mut done = false;
+        egui::Window::new(t!("Willkommen bei WandWerk", "Welcome to WandWerk"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(RichText::new(t!("So richtest du deine Hintergrundbilder ein:", "This is how you set up your wallpapers:")).size(15.0).strong());
+                ui.add_space(8.0);
+                for (ic, s) in [
+                    (Icon::Picture, t!("Zieh Bilder aus der Leiste links auf die Monitore.", "Drag pictures from the bar on the left onto the monitors.")),
+                    (Icon::Span, t!("Über die Leiste unten spannst du ein Bild über alle Monitore.", "Use the bar at the bottom to span one picture across all monitors.")),
+                    (Icon::Arrange, t!("Mit Maus und Mausrad verschiebst und zoomst du das Bild; „Anordnen“ ordnet die Monitore.", "Move and zoom the picture with mouse and wheel; “Arrange” lays out the monitors.")),
+                    (Icon::Sun, t!("Rechts gibt es Rahmen mit runden Ecken und Schatten, Abdunkeln und mehr.", "On the right there are frames with rounded corners and shadow, dimming and more.")),
+                    (Icon::Monitor, t!("WandWerk wählt je nach angeschlossenen Monitoren das passende Profil.", "WandWerk picks the matching profile for the connected monitors.")),
+                ] {
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                        icons::paint(ui.painter(), r, ic, accent(ui));
+                        ui.add(egui::Label::new(RichText::new(s).size(13.5)).wrap());
+                    });
+                    ui.add_space(6.0);
+                }
+                ui.add_space(4.0);
+                ui.vertical_centered(|ui| {
+                    if text_icon_button(ui, Icon::Next, t!("Los geht’s", "Let’s go"), true).clicked() {
+                        done = true;
+                    }
+                });
+            });
+        if done || !open {
+            self.intro = false;
+            self.settings.seen_intro = true;
+            self.save_settings();
+        }
+    }
 
     fn help_window(&mut self, ctx: &egui::Context) {
         if !self.help {
@@ -2647,6 +2839,24 @@ impl App {
             hint(ui, t!("Ändert ein anderes Programm (oder du in Windows) das Bild, setzt WandWerk es innerhalb von etwa 10 Sekunden zurück. Passiert das mehrmals kurz hintereinander, pausiert der Schutz.", "If another program (or you in Windows) changes the picture, WandWerk restores it within about 10 seconds. If that happens several times in a row, the protection pauses."));
             ui.checkbox(&mut s.override_lock, t!("Hintergrundsperre im eigenen Konto übergehen", "Override wallpaper lock in my own account"));
             hint(ui, t!("Hebt eine im eigenen Konto gesetzte Sperre auf (z. B. von DisplayFusion) und setzt das Bild über den klassischen Weg: ein Gesamtbild über alle Monitore. Eine maschinenweite Vorgabe deiner IT bleibt unberührt.", "Lifts a lock set in your own account (e.g. by DisplayFusion) and sets the picture the classic way: one combined image across all monitors. A machine-wide policy of your IT is left untouched."));
+        });
+        group(ui, t!("Favoriten-Ordner für Bilder", "Favourites folder for pictures"), |ui| {
+            hint(ui, t!("Die Bilder dieses Ordners stehen oben in der Bilderleiste immer zum Ziehen bereit.", "The pictures in this folder are always ready to drag at the top of the picture bar."));
+            ui.horizontal(|ui| {
+                if ui.button(t!("Ordner wählen …", "Choose folder …")).clicked()
+                    && let Some(d) = rfd::FileDialog::new().pick_folder()
+                {
+                    s.fav_dir = d.to_string_lossy().into_owned();
+                }
+                if !s.fav_dir.is_empty() && ui.button(t!("Entfernen", "Remove")).clicked() {
+                    s.fav_dir.clear();
+                }
+            });
+            if s.fav_dir.is_empty() {
+                hint(ui, t!("Kein Ordner gewählt.", "No folder chosen."));
+            } else {
+                ui.label(RichText::new(&s.fav_dir).weak().small());
+            }
         });
         if !self.settings.ignored.is_empty() {
             group(ui, t!("Ausgeblendete Monitore", "Hidden monitors"), |ui| {
@@ -3044,6 +3254,8 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(Margin::same(14))).show(ui, |ui| self.center(ui));
         self.settings_window(&ctx);
         self.help_window(&ctx);
+        self.big_preview_window(&ctx);
+        self.intro_window(&ctx);
         self.dialogs(&ctx);
         self.paint_toast(&ctx);
 
@@ -3084,8 +3296,23 @@ fn to_rect(a: R, screen: Rect, k: f32) -> Rect {
 }
 
 /// Rahmenring in der Vorschau zeichnen (vier Balken zwischen `outer` und `inner`).
-fn paint_frame_preview(p: &egui::Painter, outer: Rect, inner: Rect, a: [u8; 3], b: [u8; 3], grad: bool, vert: bool) {
+/// `round_px`/`shadow_px` bereits in Vorschau-Pixeln (Eckenradius, Innenschatten).
+#[allow(clippy::too_many_arguments)]
+fn paint_frame_preview(p: &egui::Painter, outer: Rect, inner: Rect, a: [u8; 3], b: [u8; 3], grad: bool, vert: bool, round_px: f32, shadow_px: f32) {
     let inner = inner.intersect(outer);
+    // Runde Ecken: den Ring als abgerundeten Strich zeichnen (Verlauf wird dabei als Vollton genähert).
+    if round_px > 0.5 {
+        let fw = (inner.left() - outer.left()).max(inner.top() - outer.top()).max(0.5);
+        let path_r = (round_px - fw / 2.0).max(0.0);
+        let mid = outer.shrink(fw / 2.0);
+        let col = Color32::from_rgb(a[0], a[1], a[2]);
+        p.rect_stroke(mid, CornerRadius::same(path_r.min(255.0) as u8), Stroke::new(fw, col), egui::StrokeKind::Middle);
+        if shadow_px > 0.5 {
+            let ri = (round_px - fw).max(0.0);
+            p.rect_stroke(inner.shrink(shadow_px / 2.0), CornerRadius::same(ri.min(255.0) as u8), Stroke::new(shadow_px, Color32::from_black_alpha(90)), egui::StrokeKind::Middle);
+        }
+        return;
+    }
     let col = |pt: Pos2| -> Color32 {
         if !grad {
             return Color32::from_rgb(a[0], a[1], a[2]);
@@ -3117,6 +3344,9 @@ fn paint_frame_preview(p: &egui::Painter, outer: Rect, inner: Rect, a: [u8; 3], 
             mesh.add_triangle(i0, i0 + 2, i0 + 3);
             p.add(mesh);
         }
+    }
+    if shadow_px > 0.5 {
+        p.rect_stroke(inner.shrink(shadow_px / 2.0), CornerRadius::ZERO, Stroke::new(shadow_px, Color32::from_black_alpha(90)), egui::StrokeKind::Middle);
     }
 }
 

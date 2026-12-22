@@ -71,18 +71,24 @@ fn blit(canvas: &mut RgbaImage, img: &RgbaImage, x0: i64, y0: i64, clip: (i64, i
 
 /// Ebene auf die Leinwand eines Monitors zeichnen
 pub fn draw(canvas: &mut RgbaImage, img: &RgbaImage, area: R, l: &Layer) -> Result<(), String> {
-    // Rahmen: den Bildbereich nach innen verkleinern und den Ring ringsum füllen.
-    let f = (l.frame as f64).min(area.w / 2.0 - 1.0).min(area.h / 2.0 - 1.0).max(0.0);
+    let mf = l.frame_for("");
+    // Rahmen: den Bildbereich nach innen verkleinern, das Bild zuerst, dann den Rahmen darüber.
+    let f = (mf.frame as f64).min(area.w / 2.0 - 1.0).min(area.h / 2.0 - 1.0).max(0.0);
     let inner = if f > 0.0 { R::new(area.x + f, area.y + f, area.w - 2.0 * f, area.h - 2.0 * f) } else { area };
-    if l.frame > 0 {
-        paint_ring(canvas, area, inner, l.frame_a, l.frame_b, l.frame_grad, l.frame_vert);
+    draw_inner(canvas, img, inner, l)?;
+    if mf.frame > 0 {
+        if mf.round == 0 && mf.shadow == 0 {
+            paint_ring(canvas, area, inner, mf.frame_a, mf.frame_b, mf.frame_grad, mf.frame_vert);
+        } else {
+            paint_frame_round(canvas, area, inner, &mf, None);
+        }
     }
-    draw_inner(canvas, img, inner, l)
+    Ok(())
 }
 
 /// Gesamtbild (über mehrere Monitore) auf einen Monitor zeichnen: das Bild läuft
 /// durchgehend weiter, der Rahmen liegt aber um **diesen** Monitor – je Monitor eigen.
-pub fn draw_span(canvas: &mut RgbaImage, img: &RgbaImage, area: R, l: &Layer, mf: &MonFrame) -> Result<(), String> {
+pub fn draw_span(canvas: &mut RgbaImage, img: &RgbaImage, area: R, l: &Layer, mf: &MonFrame, bg: [u8; 3]) -> Result<(), String> {
     draw_inner(canvas, img, area, l)?;
     if mf.frame > 0 {
         let (cw, ch) = (canvas.width() as f64, canvas.height() as f64);
@@ -90,7 +96,11 @@ pub fn draw_span(canvas: &mut RgbaImage, img: &RgbaImage, area: R, l: &Layer, mf
         if f > 0.0 {
             let outer = R::new(0.0, 0.0, cw, ch);
             let inner = R::new(f, f, cw - 2.0 * f, ch - 2.0 * f);
-            paint_ring(canvas, outer, inner, mf.frame_a, mf.frame_b, mf.frame_grad, mf.frame_vert);
+            if mf.round == 0 && mf.shadow == 0 {
+                paint_ring(canvas, outer, inner, mf.frame_a, mf.frame_b, mf.frame_grad, mf.frame_vert);
+            } else {
+                paint_frame_round(canvas, outer, inner, mf, Some(bg));
+            }
         }
     }
     Ok(())
@@ -170,6 +180,75 @@ fn paint_ring(canvas: &mut RgbaImage, area: R, inner: R, a: [u8; 3], b: [u8; 3],
                 continue; // der Bildbereich bleibt frei
             }
             canvas.put_pixel(x as u32, y as u32, frame_color(a, b, grad, vert, x as f64, y as f64, area));
+        }
+    }
+}
+
+/// Vorzeichenbehafteter Abstand zu einer abgerundeten Box (negativ innen).
+fn rrect_sdf(px: f64, py: f64, rect: R, r: f64) -> f64 {
+    let r = r.min(rect.w / 2.0).min(rect.h / 2.0).max(0.0);
+    let cx = rect.x + rect.w / 2.0;
+    let cy = rect.y + rect.h / 2.0;
+    let qx = (px - cx).abs() - (rect.w / 2.0 - r);
+    let qy = (py - cy).abs() - (rect.h / 2.0 - r);
+    (qx.max(0.0).hypot(qy.max(0.0))) + qx.max(qy).min(0.0) - r
+}
+
+/// Eine Farbe mit Deckung `a` (0…1) über ein Leinwandpixel legen.
+fn over(d: &mut Rgba<u8>, c: [u8; 3], a: f64) {
+    let a = a.clamp(0.0, 1.0);
+    for (d, s) in d.0.iter_mut().zip(c).take(3) {
+        *d = (s as f64 * a + *d as f64 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Rahmen mit abgerundeten Ecken und optionalem Innenschatten über das schon
+/// gezeichnete Bild legen. `bg` nur beim Gesamtbild: füllt die abgerundeten
+/// Außenecken wieder mit der Hintergrundfarbe (sonst bleibt dort das Bild stehen).
+fn paint_frame_round(canvas: &mut RgbaImage, outer: R, inner: R, mf: &MonFrame, bg: Option<[u8; 3]>) {
+    const SHADOW_MAX: f64 = 0.55;
+    let ro = (mf.round as f64).min(outer.w / 2.0).min(outer.h / 2.0);
+    let ri = (ro - mf.frame as f64).max(0.0).min(inner.w / 2.0).min(inner.h / 2.0);
+    let shadow = mf.shadow as f64;
+    let (cw, ch) = (canvas.width() as i64, canvas.height() as i64);
+    let x0 = (outer.x.floor() as i64).max(0);
+    let y0 = (outer.y.floor() as i64).max(0);
+    let x1 = ((outer.x + outer.w).ceil() as i64).min(cw);
+    let y1 = ((outer.y + outer.h).ceil() as i64).min(ch);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let (fx, fy) = (x as f64 + 0.5, y as f64 + 0.5);
+            let cov_out = (0.5 - rrect_sdf(fx, fy, outer, ro)).clamp(0.0, 1.0);
+            let d = canvas.get_pixel_mut(x as u32, y as u32);
+            if cov_out <= 0.0 {
+                if let Some(bg) = bg {
+                    *d = Rgba([bg[0], bg[1], bg[2], 255]);
+                }
+                continue;
+            }
+            let si = rrect_sdf(fx, fy, inner, ri);
+            let cov_in = (0.5 - si).clamp(0.0, 1.0);
+            // Außenkante zum Hintergrund überblenden (nur Gesamtbild: Bild aus der Ecke nehmen)
+            if let Some(bg) = bg
+                && cov_out < 1.0
+            {
+                over(d, bg, 1.0 - cov_out);
+            }
+            // Innenschatten: Bild nahe der Innenkante abdunkeln
+            if shadow > 0.0 && cov_in > 0.0 {
+                let dist = -si;
+                if dist < shadow {
+                    let k = SHADOW_MAX * (1.0 - dist / shadow);
+                    for c in &mut d.0[..3] {
+                        *c = (*c as f64 * (1.0 - k)).round() as u8;
+                    }
+                }
+            }
+            let fcov = (cov_out - cov_in).clamp(0.0, 1.0);
+            if fcov > 0.0 {
+                let c = frame_color(mf.frame_a, mf.frame_b, mf.frame_grad, mf.frame_vert, fx, fy, outer);
+                over(d, [c.0[0], c.0[1], c.0[2]], fcov);
+            }
         }
     }
 }
@@ -267,7 +346,7 @@ mod tests {
         let mf = MonFrame { frame: 20, frame_a: green, ..Default::default() };
         for (off, inner_want) in [(0.0, RED), (-200.0, BLUE)] {
             let mut c = canvas(200, 200);
-            draw_span(&mut c, &two(), R::new(off, 0.0, 400.0, 200.0), &Layer::default(), &mf).unwrap();
+            draw_span(&mut c, &two(), R::new(off, 0.0, 400.0, 200.0), &Layer::default(), &mf, [0, 0, 0]).unwrap();
             // Rahmen rings um DIESEN Monitor (auch an der inneren Kante zum Nachbarn)
             for (x, y) in [(0, 0), (199, 0), (0, 199), (199, 199), (100, 5), (5, 100), (195, 100)] {
                 assert_eq!(c.get_pixel(x, y).0, [0, 200, 0, 255], "Rahmen bei {x},{y} (off {off})");
@@ -277,8 +356,26 @@ mod tests {
         }
         // Ohne Rahmen (frame 0) bleibt das Bild unberührt bis zum Rand
         let mut c = canvas(200, 200);
-        draw_span(&mut c, &two(), R::new(0.0, 0.0, 400.0, 200.0), &Layer::default(), &MonFrame::default()).unwrap();
+        draw_span(&mut c, &two(), R::new(0.0, 0.0, 400.0, 200.0), &Layer::default(), &MonFrame::default(), [0, 0, 0]).unwrap();
         assert_eq!(*c.get_pixel(0, 0), RED);
+    }
+
+    #[test]
+    fn rounded_frame_cuts_corner_to_background() {
+        // Großer Eckenradius: die äußerste Ecke zeigt den Hintergrund (Gesamtbild).
+        let mf = MonFrame { frame: 10, frame_a: [0, 200, 0], round: 60, ..Default::default() };
+        let mut c = canvas(200, 200);
+        draw_span(&mut c, &two(), R::new(0.0, 0.0, 400.0, 200.0), &Layer::default(), &mf, [7, 8, 9]).unwrap();
+        // Ecke = Hintergrund, Kantenmitte = Rahmen, Mitte = Bild (linke Hälfte rot)
+        assert_eq!(c.get_pixel(0, 0).0, [7, 8, 9, 255], "Ecke Hintergrund");
+        assert_eq!(c.get_pixel(100, 0).0, [0, 200, 0, 255], "Kantenmitte Rahmen");
+        assert_eq!(*c.get_pixel(60, 100), RED, "Mitte Bild");
+        // Nicht-Gesamtbild: runde Ecke zeigt den unberührten Hintergrund der Leinwand
+        let mut c2 = canvas(200, 200);
+        let g = Layer { frame: 10, frame_a: [0, 200, 0], frame_round: 60, ..Default::default() };
+        draw(&mut c2, &two(), R::new(0.0, 0.0, 200.0, 200.0), &g).unwrap();
+        assert_eq!(*c2.get_pixel(0, 0), BLACK, "Ecke Leinwand-Hintergrund");
+        assert_eq!(c2.get_pixel(100, 0).0, [0, 200, 0, 255], "Kantenmitte Rahmen");
     }
 
     #[test]

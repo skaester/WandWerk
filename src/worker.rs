@@ -392,7 +392,7 @@ impl Engine {
                 }
                 let img = &cache.as_ref().unwrap().1;
                 if l.is_span() {
-                    render::draw_span(&mut canvas, img, *area, l, &l.frame_for(&m.key))?;
+                    render::draw_span(&mut canvas, img, *area, l, &l.frame_for(&m.key), j.profile.background)?;
                 } else {
                     render::draw(&mut canvas, img, *area, l)?;
                 }
@@ -447,7 +447,7 @@ impl Engine {
                 }
                 let img = &cache.as_ref().unwrap().1;
                 if l.is_span() {
-                    render::draw_span(&mut canvas, img, *area, l, &l.frame_for(&m.key))?;
+                    render::draw_span(&mut canvas, img, *area, l, &l.frame_for(&m.key), j.profile.background)?;
                 } else {
                     render::draw(&mut canvas, img, *area, l)?;
                 }

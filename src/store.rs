@@ -95,6 +95,10 @@ pub struct Settings {
     pub inches: HashMap<String, f32>,
     /// Monitore, die WandWerk ausblenden soll (z. B. Phantom-Monitore): Schlüssel → Anzeigename
     pub ignored: HashMap<String, String>,
+    /// Ordner, dessen Bilder immer in der Bilderleiste zum Ziehen bereitstehen (leer = keiner)
+    pub fav_dir: String,
+    /// Erststart-Hilfe schon gesehen
+    pub seen_intro: bool,
 }
 
 impl Default for Settings {
@@ -119,6 +123,8 @@ impl Default for Settings {
             last_used: HashMap::new(),
             inches: HashMap::new(),
             ignored: HashMap::new(),
+            fav_dir: String::new(),
+            seen_intro: false,
         }
     }
 }
@@ -549,4 +555,6 @@ mod tests {
         assert!(Path::new(&reise.layers[0].path).is_file());
         let _ = std::fs::remove_dir_all(&d);
     }
+
+
 }
