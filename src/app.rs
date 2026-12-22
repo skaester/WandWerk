@@ -59,6 +59,7 @@ enum Page {
 
 enum Ask {
     New(String),
+    Rename(String),
     Delete,
 }
 
@@ -108,6 +109,10 @@ pub struct App {
     background_hidden: bool,
     /// Windows nimmt kein Bild an (vermutlich Vorgabe der IT)
     locked: bool,
+    /// Eigene Kontosperre wurde zuletzt erfolgreich übergangen (Bild gesetzt, Sperre kehrt aber zurück)
+    lock_beaten: bool,
+    /// Das ruhige Hinweis-Banner zur wiederkehrenden Sperre ausblenden
+    hide_lock_note: bool,
     /// WandWerk läuft unter einem anderen Konto als der Desktop
     account: Option<(String, String)>,
     /// Taskleisten-Einstellung von Windows und wann sie zuletzt gelesen wurde
@@ -187,6 +192,8 @@ impl App {
             manager: None,
             background_hidden: false,
             locked: false,
+            lock_beaten: false,
+            hide_lock_note: false,
             account: desktop::other_account(),
             update: None,
             update_busy: false,
@@ -492,6 +499,9 @@ impl App {
                 Event::Applied { changed, ms } => {
                     // Sperre könnte aufgehoben worden sein
                     self.policy = desktop::wallpaper_policy();
+                    if self.settings.override_lock && changed > 0 {
+                        self.lock_beaten = true;
+                    }
                     self.status = if changed == 0 {
                         (t!("Hintergrundbilder sind aktuell", "Wallpapers are up to date").into(), Some(true))
                     } else {
@@ -503,7 +513,12 @@ impl App {
                 Event::Manager(m) => self.manager = m,
                 Event::Locked(l) => self.locked = l,
                 Event::Hidden(h) => self.background_hidden = h,
-                Event::Failed(e) => self.status = (e, Some(false)),
+                Event::Failed(e) => {
+                    if self.settings.override_lock {
+                        self.lock_beaten = false;
+                    }
+                    self.status = (e, Some(false));
+                }
                 Event::Thumb { key, result } => {
                     let t = match result {
                         Ok(t) => Thumb::Ready { tex: self.out.ctx.load_texture(key.0.to_string_lossy(), t.img, egui::TextureOptions::LINEAR), size: t.size, mtime: t.mtime },
@@ -773,6 +788,9 @@ impl App {
                 if ui.button(t!("Neues Profil …", "New profile …")).clicked() {
                     self.ask = Some(Ask::New(self.setup_name()));
                 }
+                if ui.button(t!("Profil umbenennen …", "Rename profile …")).clicked() {
+                    self.ask = Some(Ask::Rename(self.saved.name.clone()));
+                }
                 if ui.button(t!("Profil löschen …", "Delete profile …")).clicked() {
                     self.ask = Some(Ask::Delete);
                 }
@@ -788,7 +806,8 @@ impl App {
                     .frame(egui::Frame::NONE)
                     .desired_width(w)
                     .hint_text(t!("Profilname", "Profile name")),
-            );
+            )
+            .on_hover_text(t!("Klicken, um das Profil umzubenennen", "Click to rename the profile"));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let ic = match self.settings.theme {
@@ -1066,7 +1085,13 @@ impl App {
         if self.account.is_some() {
             self.account_banner(ui);
         } else if !self.policy.is_empty() {
-            self.policy_banner(ui);
+            if self.settings.override_lock && self.lock_beaten {
+                if !self.hide_lock_note {
+                    self.lock_ok_banner(ui);
+                }
+            } else {
+                self.policy_banner(ui);
+            }
         } else if let Some(m) = self.manager {
             self.manager_banner(ui, m);
         } else if self.background_hidden {
@@ -2005,6 +2030,22 @@ impl App {
     }
 
     /// Hinweis über den Monitoren, wenn die IT das Wallpaper regelt
+    /// Bild ist gesetzt, aber ein anderes Programm trägt die Kontosperre immer wieder ein – ruhiger Hinweis statt Alarm
+    fn lock_ok_banner(&mut self, ui: &mut Ui) {
+        let text = t!("Dein Bild ist gesetzt. Ein anderes Programm (z. B. DisplayFusion) trägt die Sperre in deinem Konto immer wieder ein. WandWerk hebt sie bei jedem Anwenden kurz auf – dein Bild bleibt erhalten. Damit die Meldung ganz verschwindet, schalte in DisplayFusion „DisplayFusion darf den Desktophintergrund verwalten“ aus.", "Your picture is set. Another program (e.g. DisplayFusion) keeps writing the lock back into your account. WandWerk lifts it briefly on every apply – your picture stays. To make this note disappear entirely, turn off “Allow DisplayFusion to manage the Desktop Wallpaper” in DisplayFusion.");
+        Self::notice_c(ui, accent(ui), t!("Hintergrundbild gesetzt – Sperre wird umgangen", "Wallpaper set – lock is being bypassed"), text, |ui| {
+            if ui.button(t!("Erneut setzen", "Set again")).clicked() {
+                self.send_job(true, true);
+            }
+            if ui.button(t!("Ausblenden", "Hide")).clicked() {
+                self.hide_lock_note = true;
+            }
+            if ui.button(t!("Diagnose …", "Diagnostics …")).clicked() {
+                self.page = Some(Page::Diagnosis);
+                self.diagnose();
+            }
+        });
+    }
     fn policy_banner(&mut self, ui: &mut Ui) {
         let names: Vec<&str> = self.policy.iter().map(|p| p.0.as_str()).collect();
         let removable = desktop::removable_lock();
@@ -2035,7 +2076,10 @@ impl App {
 
     /// Rahmen für Hinweise über den Monitoren
     fn notice(ui: &mut Ui, title: &str, text: &str, buttons: impl FnOnce(&mut Ui)) {
-        egui::Frame::new().fill(surface(ui)).stroke(Stroke::new(1.0, err_color(ui.visuals().dark_mode))).corner_radius(8.0).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+        Self::notice_c(ui, err_color(ui.visuals().dark_mode), title, text, buttons);
+    }
+    fn notice_c(ui: &mut Ui, color: egui::Color32, title: &str, text: &str, buttons: impl FnOnce(&mut Ui)) {
+        egui::Frame::new().fill(surface(ui)).stroke(Stroke::new(1.0, color)).corner_radius(8.0).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new(title).font(FontId::new(14.0, semi())));
             ui.label(text);
@@ -2236,6 +2280,14 @@ impl App {
                     }
                     go = ui.input(|i| i.key_pressed(egui::Key::Enter));
                 }
+                Ask::Rename(n) => {
+                    ui.heading(t!("Profil umbenennen", "Rename profile"));
+                    let e = ui.add(egui::TextEdit::singleline(n).desired_width(f32::INFINITY));
+                    if !e.has_focus() && !e.lost_focus() {
+                        e.request_focus();
+                    }
+                    go = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                }
                 Ask::Delete => {
                     ui.heading(t!("Profil löschen?", "Delete profile?"));
                     ui.label(tf!("„{}“ wird gelöscht. Die Bilddateien bleiben erhalten.", "“{}” will be deleted. The picture files are kept.", self.saved.name));
@@ -2243,7 +2295,11 @@ impl App {
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let l = if matches!(ask, Ask::Delete) { t!("Löschen", "Delete") } else { t!("Anlegen", "Create") };
+                let l = match ask {
+                    Ask::Delete => t!("Löschen", "Delete"),
+                    Ask::Rename(_) => t!("Umbenennen", "Rename"),
+                    Ask::New(_) => t!("Anlegen", "Create"),
+                };
                 go |= ui.button(l).clicked();
                 keep = !ui.button(t!("Abbrechen", "Cancel")).clicked();
             });
@@ -2252,6 +2308,11 @@ impl App {
             match ask {
                 Ask::New(n) if !n.trim().is_empty() => self.create_profile(&n, false),
                 Ask::New(_) => {}
+                Ask::Rename(n) if !n.trim().is_empty() => {
+                    self.profile.name = n.trim().to_string();
+                    self.save();
+                }
+                Ask::Rename(_) => {}
                 Ask::Delete => self.delete_profile(),
             }
         } else if keep && !r.should_close() {
