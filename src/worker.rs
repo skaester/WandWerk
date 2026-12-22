@@ -110,6 +110,8 @@ pub struct Job {
     pub force: bool,
     /// Änderungen durch andere Programme zurücksetzen
     pub protect: bool,
+    /// Eigene (HKCU) Sperre aufheben und ein Bild über alle Monitore setzen (klassischer Weg)
+    pub override_lock: bool,
 }
 
 /// Verhindert, dass WandWerk und ein anderes Programm sich endlos gegenseitig überschreiben
@@ -199,6 +201,8 @@ struct Engine {
     guards: HashMap<String, Guard>,
     /// Monitor-ID → Datei, die Windows nicht angenommen hat, und der Grund (erst mit „Anwenden“ erneut versuchen)
     refused: HashMap<String, (PathBuf, String)>,
+    /// zuletzt über den klassischen Weg gesetztes Gesamtbild
+    spanned: Option<PathBuf>,
 }
 
 impl Engine {
@@ -213,23 +217,38 @@ impl Engine {
         if !j.apply {
             return;
         }
-        // Fremdes Konto oder Richtlinie: nichts setzen, nur erklären
-        let stop = if let Some((own, desk)) = desktop::other_account() {
-            Some(tf!("Nichts geändert: WandWerk läuft als {}, am Desktop angemeldet ist {}", "Nothing changed: WandWerk runs as {}, but {} is signed in at the desktop", own, desk))
-        } else {
-            desktop::wallpaper_policy().first().map(|p| tf!("Nichts geändert: Richtlinie deiner IT ({})", "Nothing changed: policy of your IT ({})", p.0))
-        };
-        if let Some(e) = stop {
-            if j.force || e != self.complained {
-                self.out.send(Event::Failed(e.clone()));
+        // Falsches Konto: niemals setzen, es wäre der Desktop eines anderen Benutzers
+        if let Some((own, desk)) = desktop::other_account() {
+            self.stop(j, tf!("Nichts geändert: WandWerk läuft als {}, am Desktop angemeldet ist {}", "Nothing changed: WandWerk runs as {}, but {} is signed in at the desktop", own, desk));
+            return;
+        }
+        // Auf Wunsch die im eigenen Konto (HKCU) gesetzte Sperre aufheben und klassisch setzen
+        let mut spanning = false;
+        if j.override_lock {
+            if desktop::removable_lock() && let Err(e) = desktop::clear_user_wallpaper_lock() {
+                self.stop(j, tf!("Sperre ließ sich nicht aufheben: {e}", "Could not lift the lock: {e}"));
+                return;
             }
-            self.complained = e;
+            spanning = true;
+        }
+        // Verbleibende Sperre (maschinenweit/HKLM oder vorgegeben) kann WandWerk nicht umgehen
+        if let Some(p) = desktop::wallpaper_policy().first() {
+            self.stop(j, tf!("Nichts geändert: Sperre des Hintergrundbilds ({})", "Nothing changed: wallpaper is locked ({})", p.0));
             return;
         }
         let start = Instant::now();
         let mut errors: Vec<String> = vec![];
         let mut cache: Decoded = None;
         let (mut changed, mut restored) = (0, 0);
+        if spanning {
+            match self.span(j) {
+                Ok(Done::Set) => changed += j.monitors.len(),
+                Ok(Done::Restored) => restored += j.monitors.len(),
+                Ok(_) => {}
+                Err(e) => errors.push(e),
+            }
+            self.out.send(Event::Locked(false));
+        } else {
         if !j.protect {
             self.guards.clear();
         }
@@ -257,6 +276,7 @@ impl Engine {
                 Err(e) => errors.push(e),
             }
         }
+        }
         self.clean();
         errors.dedup();
         let e = errors.join(" · ");
@@ -270,6 +290,102 @@ impl Engine {
             self.out.send(Event::Failed(e.clone()));
         }
         self.complained = e;
+    }
+
+    /// Nichts gesetzt: Grund melden, aber eine schon gemeldete Meldung nicht wiederholen
+    fn stop(&mut self, j: &Job, e: String) {
+        if j.force || e != self.complained {
+            self.out.send(Event::Failed(e.clone()));
+        }
+        self.complained = e;
+    }
+
+    /// Klassischer Weg: die fertigen Bilder aller Monitore zu einem Gesamtbild zusammensetzen und als „Strecken“ setzen.
+    /// Nötig, wo das Setzen je Monitor nicht angezeigt wird, und um eine eigene Kontosperre zu übergehen.
+    fn span(&mut self, j: &Job) -> Result<Done, String> {
+        let mut found: Decoded = None;
+        let mut tiles = vec![];
+        for m in &j.monitors {
+            // Für jeden Monitor das fertige Einzelbild erzeugen (gleicher Weg wie sonst)
+            let f = self.tile(j, m, &mut found)?;
+            // Fremde Bilder auf nicht zugeordneten Monitoren gingen beim Gesamtbild verloren
+            if f.is_none() && desktop::get_wallpaper(&m.id).is_some_and(|c| !c.is_empty() && !render_dir_file(&c, &self.store.render)) {
+                return Err(t!("Nicht möglich: Ein Monitor zeigt ein fremdes Bild", "Not possible: one monitor shows a foreign picture").into());
+            }
+            tiles.push((m, f));
+        }
+        let mut h = DefaultHasher::new();
+        for (m, f) in &tiles {
+            (m.x, m.y, m.w, m.h, f).hash(&mut h);
+        }
+        j.profile.background.hash(&mut h);
+        let file = self.store.render.join(format!("span-{:016x}.png", h.finish()));
+        let ours = desktop::get_spanned().is_some_and(|c| c.eq_ignore_ascii_case(&file.to_string_lossy()));
+        let restore = !j.force && self.spanned.as_ref() == Some(&file);
+        if restore {
+            if ours || !j.protect {
+                return Ok(Done::Nothing);
+            }
+            match self.guards.entry("*".into()).or_default().ask(Instant::now()) {
+                Verdict::Restore => {}
+                Verdict::GiveUp => {
+                    self.out.send(Event::Manager(desktop::manager_of(&desktop::get_spanned().unwrap_or_default(), &desktop::processes())));
+                    return Err(t!("Ein anderes Programm ändert das Wallpaper immer wieder – Schutz pausiert bis „Anwenden“", "Another program keeps changing the wallpaper – protection paused until “Apply”").into());
+                }
+                Verdict::Paused => return Ok(Done::Nothing),
+            }
+        } else {
+            self.guards.remove("*");
+        }
+        if j.force || !file.exists() {
+            let tmp = file.with_extension("tmp");
+            write_png(&tmp, &compose(&tiles, j.profile.background)?)?;
+            std::fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
+        }
+        desktop::set_spanned(&file)?;
+        std::thread::sleep(Duration::from_millis(700));
+        let now = desktop::get_spanned().unwrap_or_default();
+        trace(format!("Klassisch: {now}"));
+        if !now.eq_ignore_ascii_case(&file.to_string_lossy()) {
+            self.spanned = None;
+            return Err(t!("Auch der klassische Weg wirkte nicht", "The classic way had no effect either").into());
+        }
+        self.spanned = Some(file);
+        Ok(if restore { Done::Restored } else { Done::Set })
+    }
+
+    /// Fertiges Einzelbild eines Monitors erzeugen; None, wenn dem Monitor nichts zugeordnet ist
+    fn tile(&mut self, j: &Job, m: &Monitor, cache: &mut Decoded) -> Result<Option<PathBuf>, String> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        let found: Vec<_> = j.profile.layers.iter().zip(salts(&j.profile.layers)).map(|(l, s)| resolve(l, &j.profile, j.skipped, now, s)).collect();
+        let mons = j.profile.arranged(&j.monitors);
+        let items: Vec<(&Layer, R, &Result<Found, String>)> =
+            j.profile.layers.iter().zip(&found).filter_map(|(l, f)| geometry::layer_area(l, m, &mons, j.profile.bezel).map(|a| (l, a, f))).collect();
+        if items.is_empty() {
+            return Ok(None);
+        }
+        if let Some(e) = items.iter().find_map(|i| i.2.as_ref().err()) {
+            return Err(e.clone());
+        }
+        let mut hh = DefaultHasher::new();
+        format!("1 {} {}x{} {:?} {items:?}", m.id, m.w, m.h, j.profile.background).hash(&mut hh);
+        let file = self.store.render.join(format!("{:016x}.png", hh.finish()));
+        if j.force || !file.exists() {
+            let [r, g, b] = j.profile.background;
+            let mut canvas = RgbaImage::from_pixel(m.w as u32, m.h as u32, Rgba([r, g, b, 255]));
+            for (l, area, f) in &items {
+                let f = f.as_ref().map_err(|e| e.clone())?;
+                let key = (f.path.clone(), f.mtime, l.turns, l.mirror);
+                if cache.as_ref().is_none_or(|c| c.0 != key) {
+                    *cache = Some((key, render::load(&f.path, l.turns, l.mirror)?));
+                }
+                render::draw(&mut canvas, &cache.as_ref().unwrap().1, *area, l)?;
+            }
+            let tmp = file.with_extension("tmp");
+            write_png(&tmp, &canvas)?;
+            std::fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
+        }
+        Ok(Some(file))
     }
 
     fn monitor(&mut self, j: &Job, m: &Monitor, items: &[(&Layer, R, &Result<Found, String>)], cache: &mut Decoded) -> Result<Done, String> {
@@ -374,7 +490,7 @@ impl Engine {
 
     /// Alte Bilder löschen: behalten werden die gesetzten (auch von abgesteckten Monitoren) und die 12 neuesten.
     fn clean(&self) {
-        let keep: HashSet<&PathBuf> = self.last.values().chain(self.refused.values().map(|r| &r.0)).collect();
+        let keep: HashSet<&PathBuf> = self.last.values().chain(self.refused.values().map(|r| &r.0)).chain(&self.spanned).collect();
         let mut old: Vec<_> = std::fs::read_dir(&self.store.render)
             .into_iter()
             .flatten()
@@ -387,6 +503,22 @@ impl Engine {
             let _ = std::fs::remove_file(p);
         }
     }
+}
+
+/// Bilder an ihre Stelle auf dem gesamten Desktop setzen (Koordinaten können negativ sein)
+fn compose(tiles: &[(&Monitor, Option<PathBuf>)], [r, g, b]: [u8; 3]) -> Result<RgbaImage, String> {
+    let left = tiles.iter().map(|t| t.0.x).min().unwrap_or(0);
+    let top = tiles.iter().map(|t| t.0.y).min().unwrap_or(0);
+    let right = tiles.iter().map(|t| t.0.x + t.0.w).max().unwrap_or(1);
+    let bottom = tiles.iter().map(|t| t.0.y + t.0.h).max().unwrap_or(1);
+    let mut all = RgbaImage::from_pixel((right - left) as u32, (bottom - top) as u32, Rgba([r, g, b, 255]));
+    for (m, f) in tiles {
+        if let Some(f) = f {
+            let img = image::open(f).map_err(|e| e.to_string())?.to_rgba8();
+            image::imageops::replace(&mut all, &img, (m.x - left) as i64, (m.y - top) as i64);
+        }
+    }
+    Ok(all)
 }
 
 /// Was nach dem letzten Setzen je Monitor geschah (für die Diagnose)
@@ -441,7 +573,7 @@ pub fn engine(out: Out, store: Store) -> Sender<Work> {
     let (tx, rx) = channel::<Work>();
     std::thread::spawn(move || {
         desktop::init_thread();
-        let mut e = Engine { out, store, last: HashMap::new(), originals: HashMap::new(), complained: String::new(), guards: HashMap::new(), refused: HashMap::new() };
+        let mut e = Engine { out, store, last: HashMap::new(), originals: HashMap::new(), complained: String::new(), guards: HashMap::new(), refused: HashMap::new(), spanned: None };
         e.originals = std::fs::read_to_string(e.originals_file()).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default();
         while let Ok(first) = rx.recv() {
             let (mut next, mut force, mut restore) = (first, false, false);
@@ -503,6 +635,25 @@ pub fn thumbs(out: Out) -> Sender<ThumbKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composes_the_whole_desktop() {
+        let dir = std::env::temp_dir().join(format!("wandwerk-span-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mon = |x, y, w, h| Monitor { x, y, w, h, ..Default::default() };
+        let (a, b) = (mon(0, 0, 34, 14), mon(-14, -6, 14, 25));
+        let f = dir.join("a.png");
+        write_png(&f, &RgbaImage::from_pixel(34, 14, Rgba([200, 0, 0, 255]))).unwrap();
+        let g = dir.join("b.png");
+        write_png(&g, &RgbaImage::from_pixel(14, 25, Rgba([0, 200, 0, 255]))).unwrap();
+        let all = compose(&[(&a, Some(f)), (&b, Some(g))], [1, 2, 3]).unwrap();
+        assert_eq!(all.dimensions(), (48, 25));
+        assert_eq!(all.get_pixel(0, 0).0, [0, 200, 0, 255], "links oben: Hochkant-Monitor");
+        assert_eq!(all.get_pixel(14, 5).0, [1, 2, 3, 255], "Lücke über dem breiten Monitor");
+        assert_eq!(all.get_pixel(14, 6).0, [200, 0, 0, 255], "breiter Monitor");
+        assert_eq!(all.get_pixel(47, 20).0, [1, 2, 3, 255], "Lücke unten rechts");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn guard_stops_endless_fights() {

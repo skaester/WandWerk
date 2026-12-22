@@ -16,7 +16,7 @@ Aussehen wie StartFolge/myMagic (Bausteine in `src/style.rs`, Richtlinie: `DESIG
 - Oberfläche unter Linux: Xvfb + xdotool (`mesa-vulkan-drivers` nötig); Ablage `WANDWERK_HOME=<Ordner>`, Monitore in
   `<Ordner>/monitore.txt` („1920x1080+0+0:Name:Modell:Serie:Zoll;…“, im Betrieb änderbar), dunkles Windows-Design = Datei `<Ordner>/dunkel`,
   Wallpaper-Richtlinie = Datei `<Ordner>/richtlinie`, fremde Wallpaper-Programme = Datei `<Ordner>/programme`,
-  Setzen je Monitor wirkungslos = Datei `<Ordner>/leer`, fremdes Konto = Datei `<Ordner>/konto`, Bilder ausgeblendet = `<Ordner>/ausgeblendet`,
+  Setzen je Monitor wirkungslos = Datei `<Ordner>/leer`, fremdes Konto = Datei `<Ordner>/konto`, eigene (aufhebbare) Sperre = Datei `<Ordner>/sperre_entfernbar` (klassischer Weg schreibt `gespannt.txt`), Bilder ausgeblendet = `<Ordner>/ausgeblendet`,
   PowerToys-Daten `WANDWERK_POWERTOYS=<Ordner>`
 
 ## Auslieferung
@@ -29,4 +29,5 @@ installierte Kopien, aber nur, wenn das Repository öffentlich ist (Abruf ohne A
 
 ## Firmenvorgaben
 
-Sperrt eine Organisation das Wallpaper, wird das nur erkannt und erklärt, nie umgangen (kein Ersatzweg über andere Schnittstellen).
+Sperrt eine Organisation das Wallpaper maschinenweit (HKLM) oder per echter Richtlinie, wird das nur erkannt und erklärt, nie umgangen.
+Eine Sperre allein im eigenen Konto (HKCU, oft von DisplayFusion) darf WandWerk auf ausdrücklichen Wunsch aufheben (`override_lock`) und dann klassisch (ein Gesamtbild) setzen.

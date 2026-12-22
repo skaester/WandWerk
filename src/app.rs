@@ -409,7 +409,7 @@ impl App {
         if apply && force && !fits {
             self.say(t!("Das Profil gehört zu einem anderen Monitor-Setup", "This profile belongs to a different monitor setup"));
         }
-        let _ = self.work.send(Work::Job(Job { profile: self.profile.clone(), monitors: self.monitors.clone(), skipped: self.settings.skipped, apply: apply && fits, force, protect: self.settings.protect && self.policy.is_empty() }));
+        let _ = self.work.send(Work::Job(Job { profile: self.profile.clone(), monitors: self.monitors.clone(), skipped: self.settings.skipped, apply: apply && fits, force, protect: self.settings.protect && self.policy.is_empty(), override_lock: self.settings.override_lock }));
     }
 
     fn command(&mut self, c: Cmd) {
@@ -490,6 +490,8 @@ impl App {
                     }
                 }
                 Event::Applied { changed, ms } => {
+                    // Sperre könnte aufgehoben worden sein
+                    self.policy = desktop::wallpaper_policy();
                     self.status = if changed == 0 {
                         (t!("Hintergrundbilder sind aktuell", "Wallpapers are up to date").into(), Some(true))
                     } else {
@@ -2019,10 +2021,18 @@ impl App {
     /// Hinweis über den Monitoren, wenn die IT das Wallpaper regelt
     fn policy_banner(&mut self, ui: &mut Ui) {
         let names: Vec<&str> = self.policy.iter().map(|p| p.0.as_str()).collect();
-        let text = tf!("Auf diesem PC regelt eine Richtlinie deiner IT das Wallpaper ({}). WandWerk ändert es deshalb nicht; Administratorrechte helfen nicht. Eine Ausnahme kann nur deine IT einrichten.", "On this PC a policy of your IT controls the wallpaper ({}). WandWerk therefore does not change it; administrator rights do not help. Only your IT can make an exception.", names.join(", "));
-        egui::Frame::new().fill(surface(ui)).stroke(Stroke::new(1.0, err_color(ui.visuals().dark_mode))).corner_radius(8.0).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(text);
+        let removable = desktop::removable_lock();
+        let text = if removable {
+            tf!("Eine Sperre verhindert das Ändern des Hintergrundbilds ({}). Sie steht in deinem eigenen Konto und kann von einem Programm wie DisplayFusion oder von deiner IT stammen. WandWerk kann sie für dein Konto aufheben.", "A lock prevents changing the wallpaper ({}). It is in your own account and may come from a program such as DisplayFusion or from your IT. WandWerk can lift it for your account.", names.join(", "))
+        } else {
+            tf!("Eine Richtlinie deiner IT regelt das Wallpaper ({}). WandWerk ändert es deshalb nicht; Administratorrechte helfen nicht. Eine Ausnahme kann nur deine IT einrichten.", "A policy of your IT controls the wallpaper ({}). WandWerk therefore does not change it; administrator rights do not help. Only your IT can make an exception.", names.join(", "))
+        };
+        Self::notice(ui, t!("Hintergrundbild gesperrt", "Wallpaper locked"), &text, |ui| {
+            if removable && ui.button(t!("Sperre für mein Konto aufheben", "Lift the lock for my account")).on_hover_text(t!("Entfernt nur in deinem eigenen Konto den Wert, der das Ändern verhindert, und setzt das Bild über den klassischen Weg. Eine maschinenweite Vorgabe bleibt unberührt. Stammt die Sperre von einem Programm wie DisplayFusion, schalte dort zusätzlich die Wallpaper-Verwaltung aus.", "Only in your own account, removes the value that prevents changing, and sets the picture the classic way. A machine-wide policy is left untouched. If the lock comes from a program such as DisplayFusion, also turn off its wallpaper management there.")).clicked() {
+                self.settings.override_lock = true;
+                self.save();
+                self.send_job(true, true);
+            }
             if ui.button(t!("Diagnose …", "Diagnostics …")).clicked() {
                 self.page = Some(Page::Diagnosis);
                 self.diagnose();
@@ -2119,6 +2129,8 @@ impl App {
             hint(ui, t!("Setzt das Bild neu bei Änderungen im Editor, anderer Monitor-Anordnung, Diashow-Wechsel und geänderten Bilddateien.", "Sets the wallpaper again after changes in the editor, a different monitor layout, slideshow changes and modified picture files."));
             ui.add_enabled(s.auto_apply, egui::Checkbox::new(&mut s.protect, t!("Wallpaper schützen", "Protect wallpaper")));
             hint(ui, t!("Ändert ein anderes Programm (oder du in Windows) das Bild, setzt WandWerk es innerhalb von etwa 10 Sekunden zurück. Passiert das mehrmals kurz hintereinander, pausiert der Schutz.", "If another program (or you in Windows) changes the picture, WandWerk restores it within about 10 seconds. If that happens several times in a row, the protection pauses."));
+            ui.checkbox(&mut s.override_lock, t!("Hintergrundsperre im eigenen Konto übergehen", "Override wallpaper lock in my own account"));
+            hint(ui, t!("Hebt eine im eigenen Konto gesetzte Sperre auf (z. B. von DisplayFusion) und setzt das Bild über den klassischen Weg: ein Gesamtbild über alle Monitore. Eine maschinenweite Vorgabe deiner IT bleibt unberührt.", "Lifts a lock set in your own account (e.g. by DisplayFusion) and sets the picture the classic way: one combined image across all monitors. A machine-wide policy of your IT is left untouched."));
         });
         self.taskbar_group(ui);
         self.set_tray();

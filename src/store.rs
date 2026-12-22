@@ -68,6 +68,8 @@ pub struct Settings {
     pub auto_apply: bool,
     /// Von anderen Programmen geändertes Wallpaper wieder zurücksetzen
     pub protect: bool,
+    /// Sperre des Hintergrundbilds im eigenen Konto (HKCU) aufheben und klassisch setzen
+    pub override_lock: bool,
     /// Profil nach angeschlossenen Monitoren und Windows-Design wählen
     pub auto_profile: bool,
     /// Für unbekannte Setups ein leeres Profil anlegen
@@ -95,6 +97,7 @@ impl Default for Settings {
             theme: ThemeChoice::System,
             auto_apply: true,
             protect: true,
+            override_lock: false,
             auto_profile: true,
             auto_create: true,
             tray: true,

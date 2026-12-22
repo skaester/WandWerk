@@ -289,6 +289,37 @@ mod win {
         Some(wide(&b))
     }
 
+    /// Ein Bild über den ganzen Desktop setzen (klassisch, Modus „Strecken über alle Monitore“)
+    pub fn set_spanned(file: &Path) -> Result<(), String> {
+        let (k, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(r"Control Panel\Desktop").map_err(|e| e.to_string())?;
+        k.set_value("WallpaperStyle", &"22").and_then(|_| k.set_value("TileWallpaper", &"0")).map_err(|e| e.to_string())?;
+        let f = HSTRING::from(file.as_os_str());
+        unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(f.as_ptr() as *mut _), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) }.map_err(|e| explain(&e))
+    }
+
+    /// Ist die einzige Sperre der im eigenen Konto (HKCU) gesetzte Wert, den der Benutzer selbst wieder entfernen darf?
+    pub fn removable_lock() -> bool {
+        const BASE: &str = r"Software\Microsoft\Windows\CurrentVersion";
+        let locked = |hive| RegKey::predef(hive).open_subkey(format!(r"{BASE}\Policies\ActiveDesktop")).and_then(|k| k.get_raw_value("NoChangingWallPaper")).ok().is_some_and(|v| v.to_string().trim_matches('"') != "0");
+        let prescribed = |hive| {
+            let r = RegKey::predef(hive);
+            r.open_subkey(format!(r"{BASE}\Policies\System")).and_then(|k| k.get_value::<String, _>("Wallpaper")).is_ok_and(|w| !w.trim().is_empty())
+                || r.open_subkey(format!(r"{BASE}\PersonalizationCSP")).is_ok_and(|k| k.get_value::<String, _>("DesktopImagePath").or_else(|_| k.get_value("DesktopImageUrl")).is_ok())
+        };
+        locked(HKEY_CURRENT_USER) && !locked(HKEY_LOCAL_MACHINE) && !prescribed(HKEY_CURRENT_USER) && !prescribed(HKEY_LOCAL_MACHINE)
+    }
+
+    /// Nur im eigenen Konto (HKCU): den Wert löschen, der das Ändern des Hintergrundbilds verhindert
+    pub fn clear_user_wallpaper_lock() -> Result<(), String> {
+        const BASE: &str = r"Software\Microsoft\Windows\CurrentVersion";
+        for sub in [r"Policies\ActiveDesktop", r"Policies\System"] {
+            if let Ok(k) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(format!(r"{BASE}\{sub}"), KEY_SET_VALUE) {
+                let _ = k.delete_value("NoChangingWallPaper");
+            }
+        }
+        Ok(())
+    }
+
     pub fn is_admin() -> bool {
         unsafe { IsUserAnAdmin().as_bool() }
     }
@@ -750,6 +781,21 @@ mod sim {
     }
     pub fn show_background() -> Result<(), String> {
         std::fs::remove_file(home().join("ausgeblendet")).map_err(|e| e.to_string())
+    }
+    pub fn get_spanned() -> Option<String> {
+        std::fs::read_to_string(home().join("gespannt.txt")).ok()
+    }
+    pub fn set_spanned(file: &Path) -> Result<(), String> {
+        std::fs::write(home().join("gespannt.txt"), file.display().to_string()).map_err(|e| e.to_string())
+    }
+    /// Datei `sperre_entfernbar`
+    pub fn removable_lock() -> bool {
+        home().join("sperre_entfernbar").exists()
+    }
+    pub fn clear_user_wallpaper_lock() -> Result<(), String> {
+        let _ = std::fs::remove_file(home().join("richtlinie"));
+        let _ = std::fs::remove_file(home().join("sperre_entfernbar"));
+        Ok(())
     }
     pub fn is_admin() -> bool {
         home().join("admin").exists()

@@ -82,6 +82,9 @@ Gibt eine Firmen-Richtlinie das Wallpaper vor (Gruppenrichtlinie oder Intune), k
 Administratorrechten; das kann nur die IT freigeben. WandWerk zeigt dann einen Hinweis über den Monitoren. Ebenso, wenn ein anderes Programm (z. B. DisplayFusion, UltraMon, Wallpaper
 Engine) das Wallpaper selbst verwaltet: Dessen Wallpaper-Funktion muss ausgeschaltet werden, es kann immer nur eines gelten.
 Läuft WandWerk unter einem anderen Konto als dem am Desktop angemeldeten (z. B. über ein Admin-Konto gestartet), ändert es nichts.
+Steht die Sperre nur im eigenen Konto (HKCU, z. B. von DisplayFusion gesetzt), kann WandWerk sie auf Wunsch aufheben
+(Einstellungen → „Hintergrundsperre im eigenen Konto übergehen“) und setzt das Bild über den klassischen Weg: ein Gesamtbild
+über alle Monitore. Eine maschinenweite Vorgabe (HKLM) oder eine echte Richtlinie bleibt unberührt.
 Zum Ausprobieren gibt es im Menü „Als Administrator neu starten“; nötig sind diese Rechte normalerweise nicht. In allen
 anderen Fällen hilft ☰ → Diagnose: ein kopierbarer Bericht mit den Antworten und Fehlercodes von Windows.
 
