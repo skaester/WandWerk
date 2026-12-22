@@ -24,12 +24,15 @@ pub fn current() -> Version {
     parse_version(env!("CARGO_PKG_VERSION")).unwrap_or((0, 0, 0))
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
 pub struct Manifest {
     pub version: String,
     /// Absolut oder relativ zur Adresse der latest.json
     pub url: String,
     pub sha256: String,
+    /// Optionale „Was ist neu“-Notiz aus der latest.json
+    pub notes: String,
 }
 
 /// Eingabe des Nutzers → Adresse der latest.json
@@ -163,7 +166,7 @@ mod tests {
 
     #[test]
     fn checksum_is_enforced() {
-        let m = Manifest { version: format!("9.9.{}", std::process::id()), url: "https://localhost:1/x".into(), sha256: sum(b"gut") };
+        let m = Manifest { version: format!("9.9.{}", std::process::id()), url: "https://localhost:1/x".into(), sha256: sum(b"gut"), notes: String::new() };
         let f = work_dir().unwrap().join(format!("WandWerk-Setup-{}.exe", m.version));
         std::fs::write(&f, b"gut").unwrap();
         assert_eq!(fetch(&m).unwrap(), f);

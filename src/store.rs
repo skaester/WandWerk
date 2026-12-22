@@ -201,6 +201,84 @@ impl Store {
     pub fn save_settings(&self, s: &Settings) -> Result<(), String> {
         write_atomic(&self.dir.join("einstellungen.toml"), &toml::to_string_pretty(s).map_err(|e| e.to_string())?)
     }
+
+    /// Profil mitsamt Bildern in einen Ordner `<Ziel>/<Name>` schreiben (Bilder unter `bilder/`, Pfade relativ).
+    pub fn export_profile(&self, p: &Profile, dest: &Path) -> Result<PathBuf, String> {
+        let target = dest.join(file_stem(&p.name));
+        let imgs = target.join("bilder");
+        std::fs::create_dir_all(&imgs).map_err(|e| format!("{}: {e}", imgs.display()))?;
+        let mut out = p.clone();
+        let mut map: HashMap<String, String> = HashMap::new();
+        let mut n = 0usize;
+        let copy = |src: &str, folder: bool, map: &mut HashMap<String, String>, n: &mut usize| -> String {
+            if src.trim().is_empty() {
+                return src.to_string();
+            }
+            if let Some(r) = map.get(src) {
+                return r.clone();
+            }
+            let from = PathBuf::from(src);
+            let base = from.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "bild".into());
+            let rel = format!("bilder/{:02}_{base}", *n);
+            let to = target.join(&rel);
+            let ok = if folder { copy_dir(&from, &to).is_ok() } else { std::fs::copy(&from, &to).is_ok() };
+            *n += 1;
+            let r = if ok { rel } else { src.to_string() };
+            map.insert(src.to_string(), r.clone());
+            r
+        };
+        for l in &mut out.layers {
+            l.path = copy(&l.path, l.folder, &mut map, &mut n);
+            for e in &mut l.extra {
+                *e = copy(e, true, &mut map, &mut n);
+            }
+        }
+        write_atomic(&target.join("profil.toml"), &toml::to_string_pretty(&out).map_err(|e| e.to_string())?)?;
+        Ok(target)
+    }
+
+    /// Ein mit `export_profile` geschriebenes `profil.toml` einlesen; Bilder in die Ablage kopieren, Pfade absolut machen.
+    pub fn import_profile(&self, toml_path: &Path) -> Result<Profile, String> {
+        let base = toml_path.parent().unwrap_or(Path::new("."));
+        let mut pr = read_profile(toml_path)?;
+        let dest = self.dir.join("import").join(file_stem(&pr.name));
+        std::fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+        let mut n = 0usize;
+        let bring = |src: &str, folder: bool, n: &mut usize| -> String {
+            if src.trim().is_empty() {
+                return src.to_string();
+            }
+            let from = if Path::new(src).is_absolute() { PathBuf::from(src) } else { base.join(src) };
+            // Schon vorhandene absolute Pfade so lassen
+            if Path::new(src).is_absolute() && from.exists() {
+                return src.to_string();
+            }
+            let name = from.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "bild".into());
+            let to = dest.join(format!("{:02}_{name}", *n));
+            *n += 1;
+            let ok = if folder { copy_dir(&from, &to).is_ok() } else { std::fs::copy(&from, &to).is_ok() };
+            if ok { to.display().to_string() } else { src.to_string() }
+        };
+        for l in &mut pr.layers {
+            l.path = bring(&l.path, l.folder, &mut n);
+            for e in &mut l.extra {
+                *e = bring(e, true, &mut n);
+            }
+        }
+        Ok(pr)
+    }
+}
+
+/// Einen Ordner mit allen Bilddateien (nicht rekursiv in Unterordner) kopieren.
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)?.flatten() {
+        let p = e.path();
+        if p.is_file() && let Some(name) = p.file_name() {
+            let _ = std::fs::copy(&p, to.join(name));
+        }
+    }
+    Ok(())
 }
 
 pub fn read_profile(p: &Path) -> Result<Profile, String> {
@@ -224,6 +302,48 @@ mod tests {
         assert_eq!(file_stem("nul"), "_nul");
         assert_eq!(file_stem("..\\x"), "_.._x");
         assert_eq!(file_stem(".."), "_");
+    }
+
+    #[test]
+    fn export_import() {
+        use crate::model::Layer;
+        let d = std::env::temp_dir().join(format!("wandwerk-exim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("profile")).unwrap();
+        let s = Store { dir: d.clone(), render: d.clone() };
+        // Ein Bild und ein Diashow-Ordner anlegen
+        let img = d.join("foto.jpg");
+        std::fs::write(&img, b"x").unwrap();
+        let dia = d.join("dia");
+        std::fs::create_dir_all(&dia).unwrap();
+        std::fs::write(dia.join("a.png"), b"x").unwrap();
+        let p = Profile {
+            name: "Reise".into(),
+            layers: vec![
+                Layer { path: img.display().to_string(), ..Default::default() },
+                Layer { path: dia.display().to_string(), folder: true, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        // Export in einen Zielordner
+        let out = d.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let pkg = s.export_profile(&p, &out).unwrap();
+        assert!(pkg.join("profil.toml").exists());
+        // Pfade im Export sind relativ (bilder/…)
+        let txt = std::fs::read_to_string(pkg.join("profil.toml")).unwrap();
+        assert!(txt.contains("bilder/"));
+        assert!(!txt.contains(&img.display().to_string()));
+        // In eine frische Ablage importieren
+        let d2 = d.join("ziel");
+        std::fs::create_dir_all(d2.join("profile")).unwrap();
+        let s2 = Store { dir: d2.clone(), render: d2.clone() };
+        let pr = s2.import_profile(&pkg.join("profil.toml")).unwrap();
+        assert_eq!(pr.name, "Reise");
+        // Beide Pfade zeigen jetzt auf vorhandene Dateien/Ordner in der Zielablage
+        assert!(Path::new(&pr.layers[0].path).is_file());
+        assert!(Path::new(&pr.layers[1].path).is_dir());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

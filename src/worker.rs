@@ -2,7 +2,7 @@
 
 use crate::geometry::{self, R};
 use crate::ipc::{self, Cmd};
-use crate::model::{Layer, Monitor, Profile, slide_index};
+use crate::model::{Layer, Monitor, Profile, slide_pick, slide_step};
 use crate::store::Store;
 use crate::{desktop, powertoys, render};
 use image::{ImageEncoder, Rgba, RgbaImage};
@@ -160,13 +160,21 @@ pub fn resolve(l: &Layer, p: &Profile, skipped: u64, now: u64, salt: u64) -> Res
     if !l.folder {
         return Ok(Found { mtime: mtime(&path)?, path, count: 1 });
     }
-    let dir = std::fs::read_dir(&path).map_err(|_| tf!("Ordner nicht erreichbar: {}", "Folder not reachable: {}", path.display()))?;
-    let mut v: Vec<PathBuf> = dir.flatten().map(|e| e.path()).filter(|p| render::is_image(p)).collect();
+    // Bilder aus dem Hauptordner und allen gemischten Ordnern sammeln
+    let mut v: Vec<PathBuf> = vec![];
+    for folder in std::iter::once(&l.path).chain(l.extra.iter()) {
+        if let Ok(dir) = std::fs::read_dir(PathBuf::from(folder)) {
+            v.extend(dir.flatten().map(|e| e.path()).filter(|p| render::is_image(p)));
+        }
+    }
     if v.is_empty() {
         return Err(tf!("Keine Bilder im Ordner {}", "No pictures in folder {}", path.display()));
     }
     v.sort();
-    let i = slide_index(now, p.interval, skipped, v.len(), p.shuffle, salt);
+    v.dedup();
+    // Eigener Takt der Ebene geht vor, sonst der des Profils; „täglich“ wechselt zur festen Stunde
+    let iv = if l.interval > 0 { l.interval } else { p.interval };
+    let i = slide_pick(slide_step(now, iv, p.daily, skipped), v.len(), p.shuffle, salt);
     Ok(Found { mtime: mtime(&v[i])?, count: v.len(), path: v.swap_remove(i) })
 }
 

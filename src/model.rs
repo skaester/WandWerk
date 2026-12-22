@@ -83,6 +83,10 @@ pub struct Layer {
     pub path: String,
     /// `path` ist ein Ordner, dessen Bilder abwechselnd gezeigt werden
     pub folder: bool,
+    /// Weitere Ordner, deren Bilder in dieselbe Diashow gemischt werden
+    pub extra: Vec<String>,
+    /// Eigener Wechseltakt in Minuten (0 = Takt des Profils)
+    pub interval: u32,
     pub fit: Fit,
     pub zoom: f32,
     /// Ausrichtung −1 (links/oben) … 0 (Mitte) … 1 (rechts/unten); unabhängig von der Auflösung
@@ -100,7 +104,7 @@ pub struct Layer {
 
 impl Default for Layer {
     fn default() -> Self {
-        Layer { monitor: String::new(), members: vec![], path: String::new(), folder: false, fit: Fit::Cover, zoom: 1.0, align: [0.0; 2], turns: 0, mirror: false, blur: false, dim: 0.0, area: FULL }
+        Layer { monitor: String::new(), members: vec![], path: String::new(), folder: false, extra: vec![], interval: 0, fit: Fit::Cover, zoom: 1.0, align: [0.0; 2], turns: 0, mirror: false, blur: false, dim: 0.0, area: FULL }
     }
 }
 
@@ -181,6 +185,8 @@ pub struct Profile {
     /// Diashow: Wechsel alle … Minuten (0 = nur von Hand)
     pub interval: u32,
     pub shuffle: bool,
+    /// Diashow täglich zur festen Stunde wechseln (0…23); None = nach Minuten
+    pub daily: Option<u8>,
     pub setup: Vec<Monitor>,
     /// Eigene Anordnung fürs Gesamtbild; leer = wie in Windows
     pub places: Vec<Place>,
@@ -189,7 +195,7 @@ pub struct Profile {
 
 impl Default for Profile {
     fn default() -> Self {
-        Profile { name: String::new(), auto: false, when: When::Always, background: [0, 0, 0], bezel: 0, real_size: false, interval: 30, shuffle: false, setup: vec![], places: vec![], layers: vec![] }
+        Profile { name: String::new(), auto: false, when: When::Always, background: [0, 0, 0], bezel: 0, real_size: false, interval: 30, shuffle: false, daily: None, setup: vec![], places: vec![], layers: vec![] }
     }
 }
 
@@ -350,11 +356,21 @@ pub fn select_profile<'a>(all: &'a [Profile], now: &[Monitor], dark: bool, last_
 
 /// Welches Bild eines Ordners ist gerade dran? Allein aus Uhrzeit und Weiterschalt-Zähler berechnet,
 /// damit die Diashow einen Neustart übersteht. `salt` lässt mehrere Monitore verschiedene Bilder zeigen.
-pub fn slide_index(now_secs: u64, interval_min: u32, skipped: u64, n: usize, shuffle: bool, salt: u64) -> usize {
+/// Wie oft wurde schon gewechselt? Entweder täglich zur Stunde `daily` oder alle `interval_min` Minuten.
+pub fn slide_step(now_secs: u64, interval_min: u32, daily: Option<u8>, skipped: u64) -> u64 {
+    let base = match daily {
+        Some(h) => now_secs.saturating_sub(h as u64 * 3600) / 86_400,
+        None if interval_min == 0 => 0,
+        None => now_secs / (interval_min as u64 * 60),
+    };
+    base + skipped
+}
+
+/// Aus dem Schritt den Bildindex wählen (geordnet oder gemischt).
+pub fn slide_pick(step: u64, n: usize, shuffle: bool, salt: u64) -> usize {
     if n == 0 {
         return 0;
     }
-    let step = if interval_min == 0 { 0 } else { now_secs / (interval_min as u64 * 60) } + skipped;
     let n64 = n as u64;
     if !shuffle {
         return ((step + salt) % n64) as usize;
@@ -368,6 +384,11 @@ pub fn slide_index(now_secs: u64, interval_min: u32, skipped: u64, n: usize, shu
         perm.swap(i, (x % (i as u64 + 1)) as usize);
     }
     perm[((step + salt) % n64) as usize]
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn slide_index(now_secs: u64, interval_min: u32, skipped: u64, n: usize, shuffle: bool, salt: u64) -> usize {
+    slide_pick(slide_step(now_secs, interval_min, None, skipped), n, shuffle, salt)
 }
 
 #[cfg(test)]
@@ -513,6 +534,13 @@ pub mod tests {
         }
         assert_eq!(slide_index(99999, 0, 2, 5, false, 0), 2);
         assert_eq!(slide_index(1, 1, 1, 0, true, 0), 0);
+        // Täglich um 6 Uhr: innerhalb eines Tages gleicher Schritt, nach 24 h ein weiterer
+        let day = 86_400;
+        assert_eq!(slide_step(6 * 3600 + 10, 0, Some(6), 0), 0);
+        assert_eq!(slide_step(6 * 3600 + day - 10, 0, Some(6), 0), 0);
+        assert_eq!(slide_step(6 * 3600 + day + 10, 0, Some(6), 0), 1);
+        // Eigener Minutentakt bleibt unberührt
+        assert_eq!(slide_step(600, 10, None, 0), 1);
     }
 
     #[test]

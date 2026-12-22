@@ -31,6 +31,7 @@ pub fn parse_edid(e: &[u8]) -> (String, String) {
 /// Programme, die das Wallpaper selbst verwalten: (Name, Prozess, Kennzeichen im Bildpfad)
 const MANAGERS: &[(&str, &str, &str)] = &[
     ("DisplayFusion", "displayfusion", "displayfusion"),
+    ("DisplayFusion", "displayfusionservice", "displayfusion"),
     ("UltraMon", "ultramon", "ultramon"),
     ("Wallpaper Engine", "wallpaper64", "wallpaper_engine"),
     ("Wallpaper Engine", "wallpaper32", "wallpaper_engine"),
@@ -934,6 +935,9 @@ mod tests {
         // Der Pfad zählt mehr als ein zufällig laufendes Programm
         assert_eq!(manager_of(r"C:\x\Realtime Soft\UltraMon\UltraMon Wallpaper.bmp", &run), Some("UltraMon"));
         assert_eq!(manager_of(r"C:\Bilder\a.jpg", &run[..1]), None);
+        // Auch der Hintergrunddienst von DisplayFusion wird erkannt
+        let svc = ["explorer.exe".to_string(), "DisplayFusionService.exe".to_string()];
+        assert_eq!(manager_of(r"C:\Bilder\a.jpg", &svc), Some("DisplayFusion"));
     }
 
     #[test]

@@ -90,6 +90,8 @@ pub struct App {
     lib_search: String,
     /// Fenster „Tastenkürzel“ offen
     help: bool,
+    /// Monitore, die der Nutzer trotz Phantom-Verdacht behalten will (nur diese Sitzung)
+    phantom_off: Vec<String>,
     last_edit: Option<Instant>,
     /// Offene Änderung: nach kurzer Ruhe speichern und anwenden
     pending: Option<Instant>,
@@ -187,6 +189,7 @@ impl App {
             redo: vec![],
             lib_search: String::new(),
             help: false,
+            phantom_off: vec![],
             last_edit: None,
             pending: None,
             previewed: None,
@@ -959,6 +962,37 @@ impl App {
             desktop::open(&self.store.dir.join("profile").to_string_lossy());
             ui.close();
         }
+        if ui.button(t!("Profil exportieren …", "Export profile …")).on_hover_text(t!("Profil mitsamt Bildern in einen Ordner zum Weitergeben", "Profile with its pictures into a folder to share")).clicked() {
+            self.save();
+            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                match self.store.export_profile(&self.profile, &dir) {
+                    Ok(t) => self.say(tf!("Profil exportiert nach {}", "Profile exported to {}", t.display())),
+                    Err(e) => self.status = (e, Some(false)),
+                }
+            }
+            ui.close();
+        }
+        if ui.button(t!("Profil importieren …", "Import profile …")).on_hover_text(t!("Eine exportierte „profil.toml“ wählen", "Pick an exported “profil.toml”")).clicked() {
+            if let Some(f) = rfd::FileDialog::new().add_filter("profil.toml", &["toml"]).pick_file() {
+                match self.store.import_profile(&f) {
+                    Ok(mut pr) => {
+                        pr.name = self.unique_name(&pr.name);
+                        pr.auto = false;
+                        match self.store.save(&pr) {
+                            Ok(()) => {
+                                self.profiles.push(pr.clone());
+                                self.profiles.sort_by_key(|p| p.name.to_lowercase());
+                                self.open_profile(&pr.name);
+                                self.say(tf!("Profil „{}“ importiert", "Profile “{}” imported", pr.name));
+                            }
+                            Err(e) => self.status = (e, Some(false)),
+                        }
+                    }
+                    Err(e) => self.status = (e, Some(false)),
+                }
+            }
+            ui.close();
+        }
         if ui.button(t!("Ursprüngliche Hintergrundbilder zurückholen", "Restore the original wallpapers")).clicked() {
             self.settings.auto_apply = false;
             self.pending = None;
@@ -1185,6 +1219,8 @@ impl App {
             self.hidden_banner(ui);
         } else if self.locked {
             self.locked_banner(ui);
+        } else if !self.phantom_suspects().is_empty() {
+            self.phantom_banner(ui);
         }
         let all = ui.available_rect_before_wrap();
         self.span_rect = Rect::from_min_max(pos2(all.left(), all.bottom() - 46.0), all.max);
@@ -1197,6 +1233,46 @@ impl App {
             self.span_strip(ui);
         }
         self.drag_and_drop(ui);
+    }
+
+    /// Monitore mit Phantom-Verdacht: gleiche Lage wie ein anderer oder ohne Modell/Seriennummer.
+    fn phantom_suspects(&self) -> Vec<Monitor> {
+        self.monitors
+            .iter()
+            .filter(|m| {
+                if m.primary || self.settings.ignored.contains_key(&m.key) || self.phantom_off.contains(&m.key) {
+                    return false;
+                }
+                let dup = self.monitors.iter().any(|o| o.key != m.key && o.x == m.x && o.y == m.y && o.w == m.w && o.h == m.h);
+                let nameless = m.model.trim().is_empty() && m.serial.trim().is_empty();
+                dup || nameless
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn phantom_banner(&mut self, ui: &mut Ui) {
+        let mut s = self.phantom_suspects();
+        // Bevorzugt den namenlosen Verdächtigen vorschlagen, nicht den echten Monitor daneben
+        s.sort_by_key(|m| !(m.model.trim().is_empty() && m.serial.trim().is_empty()));
+        let Some(m) = s.into_iter().next() else { return };
+        let (mut hide, mut real) = (false, false);
+        let title = t!("Möglicher Phantom-Monitor", "Possible phantom monitor");
+        let text = tf!(
+            "„{}“ wirkt wie ein Phantom – gleiche Lage wie ein anderer Monitor oder ohne Modellkennung. Ausblenden?",
+            "“{}” looks like a phantom – same position as another monitor, or without model info. Hide it?",
+            m.name
+        );
+        Self::notice_c(ui, accent(ui), title, &text, |ui| {
+            hide = ui.button(t!("Ausblenden", "Hide")).clicked();
+            real = ui.button(t!("Ist echt", "It is real")).clicked();
+        });
+        if hide {
+            self.ignore_monitor(&m.key);
+        }
+        if real {
+            self.phantom_off.push(m.key);
+        }
     }
 
     fn foreign_setup(&mut self, ui: &mut Ui) {
@@ -1845,8 +1921,49 @@ impl App {
             if let Some(Ok(f)) = &found {
                 hint(ui, &tf!("{} Bilder, gerade: {}", "{} pictures, current: {}", f.count, f.path.file_name().unwrap_or_default().to_string_lossy()));
             }
-            hint(ui, t!("Wechselzeit im Reiter „Profil“.", "Interval on the “Profile” tab."));
+            // Weitere Ordner in dieselbe Diashow mischen
+            let mut rm = None;
+            for (j, e) in self.profile.layers[i].extra.clone().iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if icon_button(ui, Icon::Reset, t!("Ordner nicht mehr mischen", "Stop mixing this folder"), 24.0).clicked() {
+                        rm = Some(j);
+                    }
+                    let name = Path::new(e).file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    ui.add(egui::Label::new(small(&format!("+ {name}")).weak()).truncate()).on_hover_text(e);
+                });
+            }
+            if let Some(j) = rm {
+                self.profile.layers[i].extra.remove(j);
+                self.found.clear();
+            }
+            if ui.button(t!("Weiteren Ordner mischen …", "Mix another folder …")).clicked()
+                && let Some(dir) = rfd::FileDialog::new().pick_folder()
+            {
+                let s = dir.display().to_string();
+                if s != self.profile.layers[i].path && !self.profile.layers[i].extra.contains(&s) {
+                    self.profile.layers[i].extra.push(s);
+                    self.found.clear();
+                }
+            }
+            // Eigener Wechseltakt dieser Diashow
+            let mut own = self.profile.layers[i].interval > 0;
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut own, t!("Eigener Takt", "Own interval")).changed() {
+                    self.profile.layers[i].interval = if own { self.profile.interval.max(1) } else { 0 };
+                    self.found.clear();
+                }
+                if self.profile.layers[i].interval > 0 {
+                    ui.add(egui::DragValue::new(&mut self.profile.layers[i].interval).range(1..=10080).speed(0.2).suffix(" min"));
+                }
+            });
+            hint(ui, if self.profile.daily.is_some() {
+                t!("Profil wechselt täglich zur festen Uhrzeit (Reiter „Profil“).", "Profile changes daily at a fixed time (“Profile” tab).")
+            } else {
+                t!("Ohne eigenen Takt gilt die Wechselzeit aus dem Reiter „Profil“.", "Without an own interval the time from the “Profile” tab applies.")
+            });
         }
+        // Ebene nach möglichen Änderungen oben neu einlesen, damit sie nicht überschrieben werden
+        let l = self.profile.layers.get(i).cloned().unwrap_or(l);
         ui.horizontal(|ui| {
             let target = self.selected_target();
             if ui.button(t!("Bild …", "Picture …")).clicked() {
@@ -1999,15 +2116,28 @@ impl App {
             hint(ui, t!("Folgt dem Windows-Design – z. B. mit PowerToys Light Switch bei Sonnenuntergang.", "Follows the Windows theme – e.g. at sunset with PowerToys Light Switch."));
         });
         group(ui, t!("Diashow", "Slideshow"), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(t!("Wechsel alle", "Change every"));
-                ui.add(egui::DragValue::new(&mut p.interval).range(0..=10080).speed(0.2).suffix(" min"));
-            });
-            if p.interval == 0 {
-                hint(ui, t!("0 = nur über „Nächstes Bild“", "0 = only via “Next picture”"));
+            let mut daily = p.daily.is_some();
+            ui.checkbox(&mut daily, t!("Täglich zur festen Uhrzeit wechseln", "Change once a day at a fixed time"));
+            if daily != p.daily.is_some() {
+                p.daily = daily.then_some(p.daily.unwrap_or(7));
+            }
+            if let Some(h) = p.daily.as_mut() {
+                ui.horizontal(|ui| {
+                    ui.label(t!("Uhrzeit", "Time"));
+                    ui.add(egui::DragValue::new(h).range(0..=23).suffix(t!(" Uhr", ":00")));
+                });
+                hint(ui, t!("Jeden Tag ein neues Bild – unabhängig vom Minutentakt.", "A new picture each day – regardless of the minute interval."));
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(t!("Wechsel alle", "Change every"));
+                    ui.add(egui::DragValue::new(&mut p.interval).range(0..=10080).speed(0.2).suffix(" min"));
+                });
+                if p.interval == 0 {
+                    hint(ui, t!("0 = nur über „Nächstes Bild“", "0 = only via “Next picture”"));
+                }
             }
             ui.checkbox(&mut p.shuffle, t!("Zufällige Reihenfolge", "Random order"));
-            hint(ui, t!("Gilt für alle Ordner in diesem Profil. Neue Bilder im Ordner werden automatisch aufgenommen.", "Applies to all folders in this profile. New pictures in the folder are picked up automatically."));
+            hint(ui, t!("Gilt für alle Ordner im Profil; einzelne Ordner können einen eigenen Takt haben. Neue Bilder werden automatisch aufgenommen.", "Applies to all folders in the profile; a single folder can have its own interval. New pictures are picked up automatically."));
         });
         group(ui, t!("Darstellung", "Appearance"), |ui| {
             ui.horizontal(|ui| {
@@ -2440,6 +2570,13 @@ impl App {
         });
         if !self.update_msg.is_empty() {
             ui.label(&self.update_msg);
+        }
+        if let Some((m, _)) = self.update.clone()
+            && !m.notes.trim().is_empty()
+        {
+            group(ui, &tf!("Was ist neu in Version {}", "What’s new in version {}", m.version), |ui| {
+                ui.label(m.notes.trim());
+            });
         }
         ui.horizontal(|ui| {
             if ui.add_enabled(!self.update_busy, egui::Button::new(t!("Jetzt prüfen", "Check now"))).clicked() {

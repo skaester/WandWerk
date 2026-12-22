@@ -13,7 +13,8 @@ rm -rf dist && mkdir -p dist
 cp "$FERTIGE_EXE" dist/WandWerk.exe
 makensis -V2 -DVERSION="$V" -DEXE="$PWD/dist/WandWerk.exe" -DOUT="$PWD/dist/WandWerk-Setup-$V.exe" installer/wandwerk.nsi
 SUM=$(sha256sum "dist/WandWerk-Setup-$V.exe" | cut -d' ' -f1)
-printf '{"version": "%s", "url": "WandWerk-Setup-%s.exe", "sha256": "%s"}\n' "$V" "$V" "$SUM" > dist/latest.json
+python3 -c 'import json,os,sys
+print(json.dumps({"version": sys.argv[1], "url": "WandWerk-Setup-%s.exe" % sys.argv[1], "sha256": sys.argv[2], "notes": os.environ.get("NOTES", "")}))' "$V" "$SUM" > dist/latest.json
 (cd dist && python3 -c 'import sys,zipfile
 with zipfile.ZipFile(sys.argv[1],"w",zipfile.ZIP_DEFLATED) as z: [z.write(f) for f in sys.argv[2:]]' "WandWerk-$V.zip" "WandWerk-Setup-$V.exe" WandWerk.exe)
 ls -l dist

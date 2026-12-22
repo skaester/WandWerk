@@ -20,5 +20,9 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y mingw-w64 nsis
       - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add x86_64-pc-windows-gnu
       - run: cargo test
-      - run: installer/build.sh
+      - run: git fetch --force --tags --depth=1 origin "$TAG" || true
+      - name: Build (mit Release-Notiz aus dem Tag)
+        run: installer/build.sh
+        env:
+          NOTES: ${{ github.event.head_commit.message }}
       - run: gh release create "$TAG" dist/WandWerk-Setup-*.exe dist/WandWerk-*.zip dist/latest.json --generate-notes
