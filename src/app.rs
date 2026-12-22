@@ -72,6 +72,8 @@ pub struct App {
     /// Zustand auf der Festplatte
     saved: Profile,
     monitors: Vec<Monitor>,
+    /// Alle von Windows gemeldeten Monitore, auch ignorierte (zum Wiederherstellen)
+    all_mons: Vec<Monitor>,
     /// Von den Monitoren gemeldete Größen (vor eigenen Eingaben)
     detected: HashMap<String, f32>,
     dark: bool,
@@ -165,6 +167,7 @@ impl App {
             profiles,
             profile,
             monitors: vec![],
+            all_mons: vec![],
             detected: HashMap::new(),
             dark: false,
             zones: HashMap::new(),
@@ -459,6 +462,8 @@ impl App {
         for e in evs {
             match e {
                 Event::Environment { monitors, dark } => {
+                    self.all_mons = monitors.clone();
+                    let monitors: Vec<Monitor> = monitors.into_iter().filter(|m| !self.settings.ignored.contains_key(&m.key)).collect();
                     let first = self.monitors.is_empty();
                     let setup_changed = setup_score(&self.monitors, &monitors) != 3;
                     let theme_changed = dark != self.dark;
@@ -1456,6 +1461,29 @@ impl App {
         resp.context_menu(|ui| self.monitor_menu(ui, &m.key));
     }
 
+    /// Einen (z. B. Phantom-)Monitor ausblenden
+    fn ignore_monitor(&mut self, key: &str) {
+        let Some(name) = self.all_mons.iter().find(|m| m.key == key).map(|m| m.name.clone()) else { return };
+        self.settings.ignored.insert(key.to_string(), name.clone());
+        self.save_settings();
+        self.reselect_monitors();
+        self.say(tf!("Monitor „{name}“ wird ausgeblendet", "Monitor “{name}” is now hidden"));
+    }
+    /// Einen ausgeblendeten Monitor wieder anzeigen
+    fn show_monitor(&mut self, key: &str) {
+        self.settings.ignored.remove(key);
+        self.save_settings();
+        self.reselect_monitors();
+    }
+    /// Monitorliste neu aus allen gemeldeten Monitoren und der Ignorierliste aufbauen
+    fn reselect_monitors(&mut self) {
+        self.monitors = self.all_mons.iter().filter(|m| !self.settings.ignored.contains_key(&m.key)).cloned().collect();
+        self.detected = self.monitors.iter().map(|m| (m.key.clone(), m.inch)).collect();
+        for m in &mut self.monitors {
+            m.inch = self.settings.inches.get(&m.key).copied().unwrap_or(m.inch);
+        }
+        self.auto_select();
+    }
     fn monitor_menu(&mut self, ui: &mut Ui, key: &str) {
         ui.set_min_width(230.0);
         let target = Some(self.selected_target().unwrap_or(Drop::Area(key.to_string(), FULL)));
@@ -1477,6 +1505,16 @@ impl App {
             }
             if menu_item(ui, t!("Entfernen", "Remove"), t!("Entf", "Del")).clicked() {
                 self.remove_layer(i);
+            }
+        }
+        if self.monitors.len() > 1 {
+            ui.separator();
+            if ui.button(t!("Diesen Monitor ausblenden", "Hide this monitor"))
+                .on_hover_text(t!("Für Phantom-Monitore, die Windows meldet, obwohl keiner angeschlossen ist. Wiederherstellen unter Einstellungen.", "For phantom monitors Windows reports although none is connected. Restore under Settings."))
+                .clicked()
+            {
+                self.ignore_monitor(key);
+                ui.close();
             }
         }
     }
@@ -2172,6 +2210,27 @@ impl App {
             ui.checkbox(&mut s.override_lock, t!("Hintergrundsperre im eigenen Konto übergehen", "Override wallpaper lock in my own account"));
             hint(ui, t!("Hebt eine im eigenen Konto gesetzte Sperre auf (z. B. von DisplayFusion) und setzt das Bild über den klassischen Weg: ein Gesamtbild über alle Monitore. Eine maschinenweite Vorgabe deiner IT bleibt unberührt.", "Lifts a lock set in your own account (e.g. by DisplayFusion) and sets the picture the classic way: one combined image across all monitors. A machine-wide policy of your IT is left untouched."));
         });
+        if !self.settings.ignored.is_empty() {
+            group(ui, t!("Ausgeblendete Monitore", "Hidden monitors"), |ui| {
+                hint(ui, t!("Diese Monitore blendet WandWerk aus – etwa Phantom-Monitore, die Windows meldet, obwohl keiner angeschlossen ist.", "WandWerk hides these monitors – e.g. phantom monitors Windows reports although none is connected."));
+                let mut restore = None;
+                let mut list: Vec<(String, String)> = self.settings.ignored.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                list.sort_by_key(|(_, name)| name.to_lowercase());
+                for (k, name) in list {
+                    ui.horizontal(|ui| {
+                        ui.label(if name.is_empty() { k.clone() } else { name });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button(t!("Wieder anzeigen", "Show again")).clicked() {
+                                restore = Some(k.clone());
+                            }
+                        });
+                    });
+                }
+                if let Some(k) = restore {
+                    self.show_monitor(&k);
+                }
+            });
+        }
         self.taskbar_group(ui);
         self.set_tray();
     }

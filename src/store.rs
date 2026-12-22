@@ -88,6 +88,8 @@ pub struct Settings {
     pub last_used: HashMap<String, u64>,
     /// Von Hand eingetragene Bildschirmgrößen (Monitor-Schlüssel → Zoll)
     pub inches: HashMap<String, f32>,
+    /// Monitore, die WandWerk ausblenden soll (z. B. Phantom-Monitore): Schlüssel → Anzeigename
+    pub ignored: HashMap<String, String>,
 }
 
 impl Default for Settings {
@@ -111,6 +113,7 @@ impl Default for Settings {
             library: vec![],
             last_used: HashMap::new(),
             inches: HashMap::new(),
+            ignored: HashMap::new(),
         }
     }
 }

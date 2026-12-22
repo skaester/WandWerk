@@ -219,8 +219,18 @@ mod win {
                     .collect())
             }
         };
-        // Ersatzweise (z. B. solange der Explorer noch startet) dieselben Gerätepfade über GDI
-        let ids = listed().ok().filter(|v| !v.is_empty()).unwrap_or_else(|| infos.iter().map(|i| (device_id(&i.szDevice), i.monitorInfo.rcMonitor)).filter(|x| !x.0.is_empty()).collect());
+        // EnumDisplayMonitors (GDI) ist maßgeblich dafür, was wirklich auf dem Desktop liegt.
+        let gdi: Vec<RECT> = infos.iter().map(|i| i.monitorInfo.rcMonitor).collect();
+        let ids = match listed().ok().filter(|v| !v.is_empty()) {
+            // Windows meldet über IDesktopWallpaper gelegentlich Phantom-Monitore (etwa bei Hybrid-GPUs
+            // oder abgesteckten Docks), die nicht zum sichtbaren Desktop gehören. Nur behalten, was GDI kennt.
+            Some(list) => {
+                let real: Vec<_> = list.iter().filter(|(_, r)| gdi.contains(r)).cloned().collect();
+                if real.is_empty() { list } else { real }
+            }
+            // Ersatzweise (z. B. solange der Explorer noch startet) dieselben Gerätepfade über GDI
+            None => infos.iter().map(|i| (device_id(&i.szDevice), i.monitorInfo.rcMonitor)).filter(|x| !x.0.is_empty()).collect(),
+        };
         let v = ids
             .into_iter()
             .map(|(id, r)| {
@@ -495,11 +505,18 @@ mod win {
                             }
                         };
                         let h = HSTRING::from(&id);
-                        let r = d.GetMonitorRECT(&h).map_or_else(|e| explain(&e), |r| format!("{},{} {}x{}", r.left, r.top, r.right - r.left, r.bottom - r.top));
+                        let rect = d.GetMonitorRECT(&h);
+                        let on_gdi = rect.as_ref().is_ok_and(|r| infos().iter().any(|i| i.monitorInfo.rcMonitor == *r));
+                        let r = rect.map_or_else(|e| explain(&e), |r| format!("{},{} {}x{} · auf Desktop (GDI): {on_gdi}", r.left, r.top, r.right - r.left, r.bottom - r.top));
                         let w = d.GetWallpaper(&h).map_or_else(|e| explain(&e), take);
                         o.push(format!("  {i}: {id}\n     {r}\n     {w}"));
                     }
                 }
+            }
+            o.push("EnumDisplayMonitors (GDI):".into());
+            for i in infos() {
+                let r = i.monitorInfo.rcMonitor;
+                o.push(format!("  {},{} {}x{} · {}", r.left, r.top, r.right - r.left, r.bottom - r.top, device_id(&i.szDevice)));
             }
         }
         o.join("\n")
