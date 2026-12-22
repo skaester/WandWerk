@@ -1,0 +1,628 @@
+//! Zugriff auf den Desktop: Monitore, Hintergrundbild, Farbschema, Autostart, Verknüpfungen.
+//! Unter Linux wird alles nachgestellt (Tests und Vorschau): `WANDWERK_MONITORS` bzw. die Datei
+//! `monitore.txt` in `WANDWERK_HOME`, Format „1920x1080+0+0:Name:Modell:Serie:Zoll;…“.
+
+use crate::model::{Monitor, assign_keys};
+
+/// Seriennummer und Name aus den EDID-Daten eines Monitors
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn parse_edid(e: &[u8]) -> (String, String) {
+    if e.len() < 128 || e[..8] != [0, 255, 255, 255, 255, 255, 255, 0] {
+        return Default::default();
+    }
+    let text = |tag: u8| {
+        (0..4)
+            .map(|i| &e[54 + i * 18..72 + i * 18])
+            .find(|d| d[..3] == [0, 0, 0] && d[3] == tag)
+            .map(|d| d[5..].iter().take_while(|&&c| c != 0x0a && c != 0).filter(|c| (0x20..0x7f).contains(*c)).map(|&c| c as char).collect::<String>().trim().to_string())
+            .unwrap_or_default()
+    };
+    let mut serial = text(0xff);
+    if serial.is_empty() {
+        let n = u32::from_le_bytes([e[12], e[13], e[14], e[15]]);
+        // 0, 1 und 0x01010101 sind verbreitete Platzhalter
+        if n > 1 && n != 0x0101_0101 && n != u32::MAX {
+            serial = n.to_string();
+        }
+    }
+    (serial, text(0xfc))
+}
+
+/// Bilddiagonale in Zoll aus den EDID-Daten; 0, wenn sie fehlt oder nicht zum Seitenverhältnis passt
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn edid_inch(e: &[u8], w: i32, h: i32) -> f32 {
+    if e.len() < 128 || w <= 0 || h <= 0 {
+        return 0.0;
+    }
+    // Erste Zeitangabe in Millimetern, ersatzweise die groben Zentimeter
+    let mm = (e[66] as u32 | (e[68] as u32 >> 4) << 8, e[67] as u32 | (e[68] as u32 & 15) << 8);
+    let has_timing = e[54] != 0 || e[55] != 0;
+    let ratio = w.max(h) as f32 / w.min(h) as f32;
+    for (a, b, tolerance) in [if has_timing { (mm.0, mm.1, 0.08) } else { (0, 0, 0.0) }, (e[21] as u32 * 10, e[22] as u32 * 10, 0.12)] {
+        let (a, b) = (a.max(b) as f32, a.min(b) as f32);
+        // Manche Fernseher und Adapter melden nur das Seitenverhältnis (160 × 90, 1600 × 900)
+        if b <= 0.0 || (a, b) == (160.0, 90.0) || (a, b) == (1600.0, 900.0) || (a / b / ratio - 1.0).abs() > tolerance {
+            continue;
+        }
+        let inch = (a.hypot(b) / 25.4 * 10.0).round() / 10.0;
+        if (5.0..=120.0).contains(&inch) {
+            return inch;
+        }
+    }
+    0.0
+}
+
+/// Gerätepfad `\\?\DISPLAY#DELA026#5&…&UID0#{…}` → (DELA026, 5&…&UID0)
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn split_path(p: &str) -> (String, String) {
+    let mut it = p.split('#').skip(1);
+    (it.next().unwrap_or_default().to_string(), it.next().unwrap_or_default().to_string())
+}
+
+/// Taskleiste auf mehreren Monitoren – die Einstellung von Windows, keine eigene
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Taskbar {
+    pub all: bool,
+    /// Schaltflächen: 0 = auf allen Taskleisten, 1 = Haupttaskleiste und die beim Fenster, 2 = nur die beim Fenster
+    pub mode: u32,
+    /// Von einer Gruppenrichtlinie abgeschaltet
+    pub locked: bool,
+    /// Tatsächlich vorhandene Taskleisten auf Nebenmonitoren
+    pub shown: usize,
+}
+
+/// Reihenfolge wie auf dem Schreibtisch: von links nach rechts, dann von oben nach unten
+fn finish(mut v: Vec<Monitor>) -> Vec<Monitor> {
+    assign_keys(&mut v);
+    v.sort_by_key(|m| (m.x, m.y));
+    v
+}
+
+#[cfg(windows)]
+pub use win::*;
+
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use std::path::Path;
+    use windows::Win32::Devices::Display::*;
+    use windows::Win32::Foundation::*;
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::*;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR};
+    use winreg::RegKey;
+    use winreg::enums::*;
+
+    /// COM für den aufrufenden Hintergrund-Thread starten
+    pub fn init_thread() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+    }
+
+    fn take(p: PWSTR) -> String {
+        unsafe {
+            let s = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0 as *const _));
+            s
+        }
+    }
+
+    fn wallpaper() -> windows::core::Result<IDesktopWallpaper> {
+        unsafe { CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL) }
+    }
+
+    unsafe extern "system" fn mon_cb(h: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
+        unsafe {
+            let v = &mut *(l.0 as *mut Vec<MONITORINFOEXW>);
+            let mut mi = MONITORINFOEXW::default();
+            mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(h, &mut mi as *mut _ as *mut MONITORINFO).as_bool() {
+                v.push(mi);
+            }
+        }
+        true.into()
+    }
+
+    fn infos() -> Vec<MONITORINFOEXW> {
+        let mut v: Vec<MONITORINFOEXW> = vec![];
+        unsafe {
+            let _ = EnumDisplayMonitors(None, None, Some(mon_cb), LPARAM(&mut v as *mut _ as isize));
+        }
+        v
+    }
+
+    fn wide(s: &[u16]) -> String {
+        String::from_utf16_lossy(&s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())])
+    }
+
+    fn device_id(device: &[u16]) -> String {
+        let mut dd = DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+        // 1 = EDD_GET_DEVICE_INTERFACE_NAME
+        let ok = unsafe { EnumDisplayDevicesW(PCWSTR(device.as_ptr()), 0, &mut dd, 1).as_bool() };
+        if ok { wide(&dd.DeviceID) } else { String::new() }
+    }
+
+    /// Billiger Fingerabdruck der Anordnung – ändert er sich, lohnt die vollständige Abfrage
+    pub fn signature() -> String {
+        infos()
+            .iter()
+            .map(|i| {
+                let (r, w) = (i.monitorInfo.rcMonitor, i.monitorInfo.rcWork);
+                format!("{},{},{},{}/{},{},{},{}:{};", r.left, r.top, r.right, r.bottom, w.left, w.top, w.right, w.bottom, device_id(&i.szDevice))
+            })
+            .collect()
+    }
+
+    /// Anzeigenamen (z. B. „DELL U2720Q“) je Gerätepfad
+    fn friendly_names() -> Vec<(String, String)> {
+        unsafe {
+            let (mut np, mut nm) = (0u32, 0u32);
+            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) != ERROR_SUCCESS {
+                return vec![];
+            }
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+            if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None) != ERROR_SUCCESS {
+                return vec![];
+            }
+            paths.truncate(np as usize);
+            paths
+                .iter()
+                .filter_map(|p| {
+                    let mut t = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+                    t.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+                    t.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+                    t.header.adapterId = p.targetInfo.adapterId;
+                    t.header.id = p.targetInfo.id;
+                    (DisplayConfigGetDeviceInfo(&mut t.header) == 0).then(|| (wide(&t.monitorDevicePath), wide(&t.monitorFriendlyDeviceName)))
+                })
+                .collect()
+        }
+    }
+
+    pub fn monitors() -> Result<Vec<Monitor>, String> {
+        let names = friendly_names();
+        let infos = infos();
+        let listed = || -> windows::core::Result<Vec<(String, RECT)>> {
+            unsafe {
+                let d = wallpaper()?;
+                Ok((0..d.GetMonitorDevicePathCount()?)
+                    .filter_map(|i| {
+                        let id = take(d.GetMonitorDevicePathAt(i).ok()?);
+                        // Abgesteckte Monitore bleiben in der Liste, haben aber kein Rechteck
+                        let r = d.GetMonitorRECT(&HSTRING::from(&id)).ok()?;
+                        (!id.is_empty() && r.right > r.left && r.bottom > r.top).then_some((id, r))
+                    })
+                    .collect())
+            }
+        };
+        // Ersatzweise (z. B. solange der Explorer noch startet) dieselben Gerätepfade über GDI
+        let ids = listed().ok().filter(|v| !v.is_empty()).unwrap_or_else(|| infos.iter().map(|i| (device_id(&i.szDevice), i.monitorInfo.rcMonitor)).filter(|x| !x.0.is_empty()).collect());
+        let v = ids
+            .into_iter()
+            .map(|(id, r)| {
+                let (model, instance) = split_path(&id);
+                let edid: Vec<u8> = RegKey::predef(HKEY_LOCAL_MACHINE)
+                    .open_subkey(format!(r"SYSTEM\CurrentControlSet\Enum\DISPLAY\{model}\{instance}\Device Parameters"))
+                    .and_then(|k| k.get_raw_value("EDID"))
+                    .map(|v| v.bytes.to_vec())
+                    .unwrap_or_default();
+                let (serial, edid_name) = parse_edid(&edid);
+                let info = infos.iter().map(|i| i.monitorInfo).find(|i| i.rcMonitor == r);
+                let work = info.map_or(r, |i| i.rcWork);
+                let name = names.iter().find(|n| n.0.eq_ignore_ascii_case(&id)).map(|n| n.1.clone()).filter(|n| !n.is_empty()).unwrap_or(edid_name);
+                Monitor {
+                    key: String::new(),
+                    name: if name.is_empty() { t!("Eingebauter Bildschirm", "Built-in display").to_string() } else { name },
+                    x: r.left,
+                    y: r.top,
+                    w: r.right - r.left,
+                    h: r.bottom - r.top,
+                    work: [work.left, work.top, work.right - work.left, work.bottom - work.top],
+                    primary: r.left == 0 && r.top == 0,
+                    id,
+                    model,
+                    instance,
+                    serial,
+                    inch: edid_inch(&edid, r.right - r.left, r.bottom - r.top),
+                }
+            })
+            .collect();
+        Ok(finish(v))
+    }
+
+    /// Aktuelles Bild; leer = einfarbig, None = Abfrage nicht möglich (z. B. startet der Explorer gerade)
+    pub fn get_wallpaper(id: &str) -> Option<String> {
+        unsafe { wallpaper().ok()?.GetWallpaper(&HSTRING::from(id)).ok().map(take) }
+    }
+
+    /// Bild für genau einen Monitor setzen
+    pub fn set_wallpaper(id: &str, file: &Path) -> Result<(), String> {
+        unsafe {
+            let d = wallpaper().map_err(|e| e.message())?;
+            d.SetWallpaper(&HSTRING::from(id), &HSTRING::from(file.as_os_str())).map_err(|e| e.message())?;
+            // Die Bilder sind pixelgenau; nur setzen, wenn nötig, sonst zeichnet Windows doppelt
+            if d.GetPosition().is_ok_and(|p| p != DWPOS_FILL) {
+                d.SetPosition(DWPOS_FILL).map_err(|e| e.message())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Windows-Design dunkel? (Umschalter u. a.: PowerToys Light Switch)
+    pub fn dark() -> bool {
+        RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+            .and_then(|k| k.get_value::<u32, _>("SystemUsesLightTheme"))
+            .is_ok_and(|v| v == 0)
+    }
+
+    /// Kennung des aktuellen virtuellen Desktops als „{GUID}“ (für FancyZones)
+    pub fn virtual_desktop() -> Option<String> {
+        let b = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops")
+            .and_then(|k| k.get_raw_value("CurrentVirtualDesktop"))
+            .ok()?
+            .bytes;
+        let g = windows::core::GUID::from_values(
+            u32::from_le_bytes(b.get(0..4)?.try_into().ok()?),
+            u16::from_le_bytes(b.get(4..6)?.try_into().ok()?),
+            u16::from_le_bytes(b.get(6..8)?.try_into().ok()?),
+            b.get(8..16)?.try_into().ok()?,
+        );
+        Some(format!("{{{g:?}}}"))
+    }
+
+    const ADVANCED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+    const POLICY: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
+
+    pub fn taskbar() -> Taskbar {
+        let mut shown = 0;
+        let mut last = None;
+        while let Ok(h) = unsafe { FindWindowExW(None, last, windows::core::w!("Shell_SecondaryTrayWnd"), None) } {
+            // Obergrenze, falls sich die Fensterliste währenddessen ändert
+            if h.is_invalid() || shown >= 32 {
+                break;
+            }
+            shown += 1;
+            last = Some(h);
+        }
+        let k = RegKey::predef(HKEY_CURRENT_USER).open_subkey(ADVANCED);
+        let get = |n: &str| k.as_ref().ok().and_then(|k| k.get_value::<u32, _>(n).ok());
+        let locked = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].into_iter().any(|h| RegKey::predef(h).open_subkey(POLICY).and_then(|k| k.get_value::<u32, _>("TaskbarNoMultimon")).is_ok_and(|v| v != 0));
+        // Ohne Eintrag gilt die Vorgabe der Windows-Version: am Ergebnis ablesen
+        Taskbar { all: get("MMTaskbarEnabled").map_or(shown > 0, |v| v != 0), mode: get("MMTaskbarMode").unwrap_or(0).min(2), locked, shown }
+    }
+
+    pub fn set_taskbar(t: Taskbar) -> Result<(), String> {
+        let (k, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(ADVANCED).map_err(|e| e.to_string())?;
+        k.set_value("MMTaskbarEnabled", &(t.all as u32)).map_err(|e| e.to_string())?;
+        k.set_value("MMTaskbarMode", &t.mode).map_err(|e| e.to_string())?;
+        // Der Explorer liest seine Taskleisten-Einstellungen daraufhin neu ein. Mit Zeitlimit statt
+        // SendNotifyMessage, weil der Text bis zur Zustellung gültig bleiben muss; eigener Thread,
+        // damit hängende Programme die Oberfläche nicht aufhalten.
+        std::thread::spawn(|| unsafe {
+            let text = windows::core::w!("TraySettings");
+            SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(text.0 as isize), SMTO_ABORTIFHUNG, 1000, None);
+        });
+        Ok(())
+    }
+
+    /// Explorer (Taskleiste, Desktop) neu starten; offene Ordnerfenster schließen sich dabei
+    pub fn restart_explorer() {
+        std::thread::spawn(|| {
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("taskkill").args(["/f", "/im", "explorer.exe"]).creation_flags(0x0800_0000).status();
+            // Meist startet Windows ihn selbst wieder; sonst nachhelfen
+            for _ in 0..12 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                if unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) }.is_ok_and(|h| !h.is_invalid()) {
+                    return;
+                }
+            }
+            let _ = std::process::Command::new("explorer.exe").spawn();
+        });
+    }
+
+    const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+    pub fn autostart() -> bool {
+        RegKey::predef(HKEY_CURRENT_USER).open_subkey(RUN_KEY).and_then(|k| k.get_value::<String, _>("WandWerk")).is_ok()
+    }
+
+    pub fn set_autostart(on: bool) -> Result<(), String> {
+        let (k, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN_KEY).map_err(|e| e.to_string())?;
+        if on {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            k.set_value("WandWerk", &format!("\"{}\" --tray", exe.display())).map_err(|e| e.to_string())
+        } else {
+            let _ = k.delete_value("WandWerk");
+            Ok(())
+        }
+    }
+
+    /// `wandwerk:`-Adressen auf dieses Programm zeigen lassen
+    pub fn register_uri() {
+        let Ok(exe) = std::env::current_exe() else { return };
+        let r = || -> std::io::Result<()> {
+            let (k, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(r"Software\Classes\wandwerk")?;
+            k.set_value("", &"URL:WandWerk")?;
+            k.set_value("URL Protocol", &"")?;
+            let (c, _) = k.create_subkey(r"shell\open\command")?;
+            c.set_value("", &format!("\"{}\" \"%1\"", exe.display()))
+        };
+        let _ = r();
+    }
+
+    /// Mit dem Installer installiert? Nur dann darf das Setup still aktualisieren.
+    pub fn installed() -> bool {
+        let dir: Option<String> = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\WandWerk")
+            .and_then(|k| k.get_value("InstallLocation"))
+            .ok();
+        let exe = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok());
+        dir.and_then(|d| Path::new(&d).canonicalize().ok()).is_some_and(|d| exe.is_some_and(|e| e.parent() == Some(&d)))
+    }
+
+    /// Startmenü-Einträge je Profil (Name, Argumente); PowerToys Run und die Befehlspalette finden sie von selbst.
+    /// Eine leere Liste entfernt den Ordner wieder.
+    pub fn sync_shortcuts(list: &[(String, String)]) -> Result<(), String> {
+        let dir = dirs::config_dir().ok_or("APPDATA")?.join(r"Microsoft\Windows\Start Menu\Programs\WandWerk Profile");
+        let wanted: Vec<_> = list.iter().map(|(n, a)| (dir.join(format!("{}.lnk", crate::store::file_stem(n))), a)).collect();
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if e.path().extension().is_some_and(|x| x == "lnk") && !wanted.iter().any(|w| w.0 == e.path()) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+        if wanted.is_empty() {
+            let _ = std::fs::remove_dir(&dir);
+            return Ok(());
+        }
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        for (file, args) in wanted {
+            let r = || -> windows::core::Result<()> {
+                unsafe {
+                    let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+                    l.SetPath(&HSTRING::from(exe.as_os_str()))?;
+                    l.SetArguments(&HSTRING::from(args.as_str()))?;
+                    l.cast::<IPersistFile>()?.Save(&HSTRING::from(file.as_os_str()), true)
+                }
+            };
+            r().map_err(|e| e.message())?;
+        }
+        Ok(())
+    }
+
+    /// Mauszeiger in Bildschirm-Pixeln (egui erfährt sie beim Ziehen aus dem Explorer nicht)
+    pub fn cursor() -> Option<(i32, i32)> {
+        let mut p = POINT::default();
+        unsafe { GetCursorPos(&mut p).ok()? };
+        Some((p.x, p.y))
+    }
+
+    struct Plate {
+        number: String,
+        name: String,
+    }
+
+    unsafe extern "system" fn plate_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        unsafe {
+            if msg != WM_PAINT {
+                return DefWindowProcW(h, msg, w, l);
+            }
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(h, &mut ps);
+            let mut r = RECT::default();
+            let _ = GetClientRect(h, &mut r);
+            let brush = CreateSolidBrush(COLORREF(0x00b8_5f00)); // BGR: Akzentblau #005FB8
+            FillRect(dc, &r, brush);
+            let _ = DeleteObject(brush.into());
+            let p = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Plate;
+            if let Some(p) = p.as_ref() {
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, COLORREF(0x00ff_ffff));
+                let size = r.bottom;
+                let text = |s: &str, height: i32, weight: i32, mut area: RECT, flags: DRAW_TEXT_FORMAT| {
+                    let f = CreateFontW(-height, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, windows::core::w!("Segoe UI"));
+                    let old = SelectObject(dc, f.into());
+                    let mut t: Vec<u16> = s.encode_utf16().collect();
+                    DrawTextW(dc, &mut t, &mut area, flags | DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    SelectObject(dc, old);
+                    let _ = DeleteObject(f.into());
+                };
+                text(&p.number, size * 6 / 10, 600, RECT { bottom: size * 8 / 10, ..r }, DRAW_TEXT_FORMAT(0));
+                text(&p.name, size / 12, 400, RECT { left: size / 20, right: r.right - size / 20, top: size * 78 / 100, bottom: size * 95 / 100 }, DT_END_ELLIPSIS);
+            }
+            let _ = EndPaint(h, &ps);
+            LRESULT(0)
+        }
+    }
+
+    /// Große Nummer in der Mitte jedes Monitors einblenden (klickt durch, nimmt keinen Fokus)
+    pub fn identify(list: Vec<(String, Monitor)>, time: std::time::Duration) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        if BUSY.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        std::thread::spawn(move || unsafe {
+            let class = windows::core::w!("WandWerkNummer");
+            // Mehrfaches Anmelden derselben Klasse schlägt folgenlos fehl
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plate_proc), lpszClassName: class, ..Default::default() });
+            let mut open = vec![];
+            for (number, m) in list {
+                let s = m.w.min(m.h) * 2 / 5;
+                let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+                let Ok(h) = CreateWindowExW(ex, class, None, WS_POPUP, m.x + (m.w - s) / 2, m.y + (m.h - s) / 2, s, s, None, None, None, None) else { continue };
+                let plate = Box::new(Plate { number, name: m.name });
+                SetWindowLongPtrW(h, GWLP_USERDATA, &*plate as *const Plate as isize);
+                let _ = SetLayeredWindowAttributes(h, COLORREF(0), 235, LWA_ALPHA);
+                SetWindowRgn(h, Some(CreateRoundRectRgn(0, 0, s + 1, s + 1, s / 6, s / 6)), true);
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                open.push((h, plate));
+            }
+            let end = std::time::Instant::now() + time;
+            while std::time::Instant::now() < end {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            for (h, plate) in open {
+                let _ = DestroyWindow(h);
+                drop(plate);
+            }
+            BUSY.store(false, Ordering::Release);
+        });
+    }
+
+    pub fn open(target: &str) {
+        unsafe {
+            ShellExecuteW(None, windows::core::w!("open"), &HSTRING::from(target), None, None, SW_SHOWNORMAL);
+        }
+    }
+
+    pub fn message_box(title: &str, text: &str) {
+        unsafe {
+            MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(title), MB_OK | MB_ICONINFORMATION);
+        }
+    }
+
+    pub fn system_lang_is_german() -> bool {
+        unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() & 0x3ff == 0x07 }
+    }
+}
+
+#[cfg(not(windows))]
+pub use sim::*;
+
+#[cfg(not(windows))]
+mod sim {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn home() -> PathBuf {
+        crate::store::Store::open().dir
+    }
+
+    pub fn init_thread() {}
+
+    pub fn signature() -> String {
+        std::fs::read_to_string(home().join("monitore.txt")).ok().or_else(|| std::env::var("WANDWERK_MONITORS").ok()).unwrap_or_else(|| "2560x1440+0+0:DELL U2720Q:DELA0EC:7K1;1920x1080+2560+200:LG 24MK:GSM5B34:".into())
+    }
+
+    pub fn monitors() -> Result<Vec<Monitor>, String> {
+        let v = signature()
+            .trim()
+            .split(';')
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let mut f = s.split(':');
+                let g: Vec<i32> = f.next()?.replace("+-", "+~").split(['x', '+']).filter_map(|n| n.replace('~', "-").parse().ok()).collect();
+                let [w, h, x, y] = g[..] else { return None };
+                let mut next = || f.next().unwrap_or_default().to_string();
+                let (name, model, serial, inch) = (next(), next(), next(), next().parse().unwrap_or(0.0));
+                Some(Monitor { key: String::new(), name, x, y, w, h, work: [x, y, w, h - 48], primary: x == 0 && y == 0, id: format!("SIM{i}"), model, instance: format!("5&1&0&UID{i}"), serial, inch })
+            })
+            .collect();
+        Ok(finish(v))
+    }
+
+    pub fn get_wallpaper(id: &str) -> Option<String> {
+        std::fs::read_to_string(home().join(format!("desktop-{id}.txt"))).ok()
+    }
+    pub fn set_wallpaper(id: &str, file: &Path) -> Result<(), String> {
+        std::fs::write(home().join(format!("desktop-{id}.txt")), file.display().to_string()).map_err(|e| e.to_string())
+    }
+    pub fn dark() -> bool {
+        home().join("dunkel").exists()
+    }
+    pub fn virtual_desktop() -> Option<String> {
+        None
+    }
+    pub fn autostart() -> bool {
+        false
+    }
+    pub fn set_autostart(_: bool) -> Result<(), String> {
+        Err(t!("Nur unter Windows möglich", "Only available on Windows").into())
+    }
+    /// Datei `taskleiste`: „an Modus gesperrt vorhandene“, z. B. „1 0 0 2“
+    pub fn taskbar() -> Taskbar {
+        let t = std::fs::read_to_string(home().join("taskleiste")).unwrap_or_default();
+        let v: Vec<u32> = t.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+        let [all, mode, locked, shown] = v[..] else { return Taskbar::default() };
+        Taskbar { all: all != 0, mode, locked: locked != 0, shown: shown as usize }
+    }
+    pub fn set_taskbar(t: Taskbar) -> Result<(), String> {
+        std::fs::write(home().join("taskleiste"), format!("{} {} {} {}", t.all as u32, t.mode, t.locked as u32, t.shown)).map_err(|e| e.to_string())
+    }
+    pub fn restart_explorer() {
+        println!("Explorer neu starten");
+    }
+    pub fn register_uri() {}
+    pub fn installed() -> bool {
+        false
+    }
+    pub fn sync_shortcuts(_: &[(String, String)]) -> Result<(), String> {
+        Ok(())
+    }
+    pub fn cursor() -> Option<(i32, i32)> {
+        None
+    }
+    pub fn identify(list: Vec<(String, Monitor)>, _: std::time::Duration) {
+        for (n, m) in list {
+            println!("Nummer {n}: {} bei {},{}", m.name, m.x, m.y);
+        }
+    }
+    pub fn open(target: &str) {
+        println!("open {target}");
+    }
+    pub fn message_box(title: &str, text: &str) {
+        println!("{title}\n{text}");
+    }
+    pub fn system_lang_is_german() -> bool {
+        !std::env::var("LANG").unwrap_or_default().starts_with("en")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edid() {
+        let mut e = vec![0u8; 128];
+        e[..8].copy_from_slice(&[0, 255, 255, 255, 255, 255, 255, 0]);
+        e[12..16].copy_from_slice(&123456u32.to_le_bytes());
+        assert_eq!(parse_edid(&e).0, "123456");
+        e[72..90].copy_from_slice(b"\0\0\0\xff\0ABC123\n      ");
+        e[90..108].copy_from_slice(b"\0\0\0\xfc\0DELL U2720Q\n ");
+        assert_eq!(parse_edid(&e), ("ABC123".into(), "DELL U2720Q".into()));
+        assert_eq!(parse_edid(&e[..50]), Default::default());
+    }
+
+    #[test]
+    fn physical_size() {
+        let mut e = vec![0u8; 128];
+        assert_eq!(edid_inch(&e, 1920, 1080), 0.0);
+        // 597 × 336 mm (27 Zoll)
+        (e[54], e[66], e[67], e[68]) = (1, 0x55, 0x50, 0x21);
+        assert_eq!(edid_inch(&e, 2560, 1440), 27.0);
+        assert_eq!(edid_inch(&e, 1440, 2560), 27.0, "hochkant");
+        assert_eq!(edid_inch(&e, 1280, 1024), 0.0, "falsches Seitenverhältnis");
+        // Nur Seitenverhältnis gemeldet: Zentimeter-Angabe benutzen
+        (e[66], e[67], e[68], e[21], e[22]) = (160, 90, 0, 53, 30);
+        assert_eq!(edid_inch(&e, 1920, 1080), 24.0);
+    }
+
+    #[test]
+    fn device_path() {
+        assert_eq!(split_path(r"\\?\DISPLAY#GSM1388#4&125707d6&0&UID8388688#{e6f07b5f-ee97}"), ("GSM1388".into(), "4&125707d6&0&UID8388688".into()));
+        assert_eq!(split_path("x"), Default::default());
+    }
+}

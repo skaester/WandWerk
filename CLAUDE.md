@@ -1,0 +1,22 @@
+# WandWerk – Hinweise für Claude
+
+Windows-Programm in Rust (egui). Oberfläche Deutsch/Englisch (`t!("de", "en")` aus `src/i18n.rs`), Doku auf Deutsch.
+Aussehen wie StartFolge/myMagic (Bausteine in `src/style.rs`, Richtlinie: `DESIGN.md` in my_Magic).
+
+## Aufbau
+
+- `model.rs` Profile, Ebenen, Profilauswahl · `geometry.rs` Lageberechnung (Vorschau **und** fertiges Bild) · `render.rs` Bild je Monitor
+- `worker.rs` Hintergrund-Threads (Beobachten, Rechnen, Vorschaubilder) · `app.rs` Oberfläche
+- `desktop.rs` Windows-API, unter Linux nachgestellt · `powertoys.rs` FancyZones lesen · `ipc.rs` Befehlszeile/laufende Instanz · `update.rs`
+
+## Bauen und testen
+
+- `cargo test`, `cargo clippy` und `cargo clippy --target x86_64-pc-windows-gnu`
+- Alles für die Auslieferung: `installer/build.sh` → `dist/` (braucht `mingw-w64`, `nsis`)
+- Oberfläche unter Linux: Xvfb + xdotool (`mesa-vulkan-drivers` nötig); Ablage `WANDWERK_HOME=<Ordner>`, Monitore in
+  `<Ordner>/monitore.txt` („1920x1080+0+0:Name:Modell:Serie:Zoll;…“, im Betrieb änderbar), dunkles Windows-Design = Datei `<Ordner>/dunkel`,
+  PowerToys-Daten `WANDWERK_POWERTOYS=<Ordner>`
+
+## Auslieferung
+
+Wie StartFolge: immer als **ZIP** (Firewall des Nutzers), nie als nackte EXE; `*.exe` und `*.zip` nie auf `main` committen.

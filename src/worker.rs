@@ -1,0 +1,447 @@
+//! Hintergrundarbeit: Umgebung beobachten, Bilder berechnen und setzen, Vorschaubilder laden.
+
+use crate::geometry::{self, R};
+use crate::ipc::{self, Cmd};
+use crate::model::{Layer, Monitor, Profile, slide_index};
+use crate::store::Store;
+use crate::{desktop, powertoys, render};
+use image::{ImageEncoder, Rgba, RgbaImage};
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub enum Event {
+    Environment { monitors: Vec<Monitor>, dark: bool },
+    /// Windows-Design oder FancyZones-Zonen haben sich geändert
+    Zones(Vec<(String, Vec<powertoys::Zone>)>),
+    Cmd(Cmd),
+    /// Regelmäßig: Diashow und geänderte Bilddateien prüfen
+    Tick,
+    Resolved(Vec<Result<Found, String>>),
+    Applied { changed: usize, ms: u128 },
+    /// So viele von anderen Programmen geänderte Bilder wurden zurückgesetzt
+    Restored(usize),
+    Failed(String),
+    Thumb { key: ThumbKey, result: Result<Thumb, String> },
+    Update(Result<Option<crate::update::Manifest>, String>),
+    UpdateReady(crate::update::Manifest, PathBuf),
+}
+
+#[derive(Clone)]
+pub struct Out {
+    pub tx: Sender<Event>,
+    pub ctx: egui::Context,
+}
+
+impl Out {
+    pub fn send(&self, e: Event) {
+        let _ = self.tx.send(e);
+        self.ctx.request_repaint();
+    }
+}
+
+/// Monitore, Farbschema, Zonen und Befehle anderer Aufrufe beobachten
+pub fn watch(out: Out, store: Store) {
+    std::thread::spawn(move || {
+        desktop::init_thread();
+        let waiter = ipc::wake::Waiter::new();
+        let (mut sent, mut last_zones) = (None, None);
+        let (mut prev_sig, mut tick) = (String::new(), Instant::now());
+        let mut mons = vec![];
+        loop {
+            for c in ipc::receive(&store.dir) {
+                out.send(Event::Cmd(c));
+            }
+            // Beim An-/Abstecken meldet Windows kurz Zwischenstände: erst nach zwei gleichen Messungen glauben
+            let sig = desktop::signature();
+            let state = (sig.clone(), desktop::dark());
+            if !sig.is_empty() && (sig == prev_sig || sent.is_none()) && sent.as_ref() != Some(&state) {
+                match desktop::monitors() {
+                    Ok(m) if !m.is_empty() => {
+                        mons = m.clone();
+                        out.send(Event::Environment { monitors: m, dark: state.1 });
+                        sent = Some(state);
+                    }
+                    Ok(_) => {}
+                    Err(e) => out.send(Event::Failed(e)),
+                }
+            }
+            prev_sig = sig;
+            let z: Vec<_> = mons.iter().map(|m| m.key.clone()).zip(powertoys::zones(&mons, desktop::virtual_desktop().as_deref())).collect();
+            if last_zones.as_ref() != Some(&z) {
+                last_zones = Some(z.clone());
+                out.send(Event::Zones(z));
+            }
+            if tick.elapsed() > Duration::from_secs(10) {
+                tick = Instant::now();
+                out.send(Event::Tick);
+            }
+            waiter.wait();
+        }
+    });
+}
+
+/// Aktuelles Bild einer Ebene
+#[derive(Clone, PartialEq, Debug)]
+pub struct Found {
+    pub path: PathBuf,
+    pub mtime: u64,
+    /// Anzahl der Bilder im Ordner (1 bei einem einzelnen Bild)
+    pub count: usize,
+}
+
+pub struct Job {
+    pub profile: Profile,
+    pub monitors: Vec<Monitor>,
+    pub skipped: u64,
+    /// false = nur nachsehen, welche Bilder dran sind (Vorschau)
+    pub apply: bool,
+    /// Auch setzen, wenn sich nichts geändert hat
+    pub force: bool,
+    /// Änderungen durch andere Programme zurücksetzen
+    pub protect: bool,
+}
+
+/// Verhindert, dass WandWerk und ein anderes Programm sich endlos gegenseitig überschreiben
+#[derive(Default)]
+struct Guard {
+    times: Vec<Instant>,
+    paused: bool,
+}
+
+#[derive(PartialEq, Debug)]
+enum Verdict {
+    Restore,
+    /// Zu oft hintereinander: einmal melden, danach `Paused`
+    GiveUp,
+    Paused,
+}
+
+impl Guard {
+    fn ask(&mut self, now: Instant) -> Verdict {
+        if self.paused {
+            return Verdict::Paused;
+        }
+        self.times.retain(|t| now.duration_since(*t) < Duration::from_secs(120));
+        if self.times.len() >= 3 {
+            self.paused = true;
+            return Verdict::GiveUp;
+        }
+        self.times.push(now);
+        Verdict::Restore
+    }
+}
+
+pub enum Work {
+    Job(Job),
+    /// Hintergrundbilder von vor WandWerk zurückholen
+    Restore,
+}
+
+fn mtime(p: &Path) -> Result<u64, String> {
+    let m = std::fs::metadata(p).and_then(|m| m.modified()).map_err(|_| tf!("Nicht erreichbar: {}", "Not reachable: {}", p.display()))?;
+    Ok(m.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64)
+}
+
+pub fn resolve(l: &Layer, p: &Profile, skipped: u64, now: u64, salt: u64) -> Result<Found, String> {
+    let path = PathBuf::from(&l.path);
+    if !l.folder {
+        return Ok(Found { mtime: mtime(&path)?, path, count: 1 });
+    }
+    let dir = std::fs::read_dir(&path).map_err(|_| tf!("Ordner nicht erreichbar: {}", "Folder not reachable: {}", path.display()))?;
+    let mut v: Vec<PathBuf> = dir.flatten().map(|e| e.path()).filter(|p| render::is_image(p)).collect();
+    if v.is_empty() {
+        return Err(tf!("Keine Bilder im Ordner {}", "No pictures in folder {}", path.display()));
+    }
+    v.sort();
+    let i = slide_index(now, p.interval, skipped, v.len(), p.shuffle, salt);
+    Ok(Found { mtime: mtime(&v[i])?, count: v.len(), path: v.swap_remove(i) })
+}
+
+/// Ebenen mit demselben Ordner sollen verschiedene Bilder zeigen
+fn salts(layers: &[Layer]) -> Vec<u64> {
+    layers.iter().enumerate().map(|(i, l)| layers[..i].iter().filter(|o| o.folder && o.path == l.path).count() as u64).collect()
+}
+
+fn render_dir_file(p: &str, dir: &Path) -> bool {
+    Path::new(p).parent().is_some_and(|d| d.to_string_lossy().eq_ignore_ascii_case(&dir.to_string_lossy()))
+}
+
+/// Zuletzt geladenes Bild (Pfad, Änderungszeit, Drehung, Spiegelung) – beim Gesamtbild brauchen es alle Monitore
+type Decoded = Option<((PathBuf, u64, u8, bool), RgbaImage)>;
+
+/// Was an einem Monitor geschehen ist
+enum Done {
+    Nothing,
+    Set,
+    Restored,
+}
+
+struct Engine {
+    out: Out,
+    store: Store,
+    /// Monitor-ID → zuletzt gesetzte Datei
+    last: HashMap<String, PathBuf>,
+    /// Monitor-ID → Bild von vor WandWerk
+    originals: HashMap<String, String>,
+    complained: String,
+    /// Monitor-ID → Schutz vor fremden Änderungen
+    guards: HashMap<String, Guard>,
+}
+
+impl Engine {
+    fn originals_file(&self) -> PathBuf {
+        self.store.dir.join("urspruenglich.toml")
+    }
+
+    fn job(&mut self, j: &Job) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        let found: Vec<_> = j.profile.layers.iter().zip(salts(&j.profile.layers)).map(|(l, s)| resolve(l, &j.profile, j.skipped, now, s)).collect();
+        self.out.send(Event::Resolved(found.clone()));
+        if !j.apply {
+            return;
+        }
+        let start = Instant::now();
+        let mut errors: Vec<String> = vec![];
+        let mut cache: Decoded = None;
+        let (mut changed, mut restored) = (0, 0);
+        if !j.protect {
+            self.guards.clear();
+        }
+        let mons = j.profile.arranged(&j.monitors);
+        for m in &j.monitors {
+            let items: Vec<(&Layer, R, &Result<Found, String>)> =
+                j.profile.layers.iter().zip(&found).filter_map(|(l, f)| geometry::layer_area(l, m, &mons, j.profile.bezel).map(|a| (l, a, f))).collect();
+            if items.is_empty() {
+                // Nichts zugeordnet: Bild von Windows stehen lassen bzw. zurückholen
+                if self.back_to_original(m) {
+                    changed += 1;
+                }
+                continue;
+            }
+            if let Some(e) = items.iter().find_map(|i| i.2.as_ref().err()) {
+                // z. B. Netzlaufwerk noch nicht verbunden: bisheriges Bild behalten, später erneut versuchen
+                errors.push(e.clone());
+                continue;
+            }
+            match self.monitor(j, m, &items, &mut cache) {
+                Ok(Done::Nothing) => {}
+                Ok(Done::Set) => changed += 1,
+                Ok(Done::Restored) => restored += 1,
+                Err(e) => errors.push(e),
+            }
+        }
+        self.clean();
+        errors.dedup();
+        let e = errors.join(" · ");
+        if e.is_empty() {
+            if restored > 0 {
+                self.out.send(Event::Restored(restored));
+            } else if changed > 0 || j.force || !self.complained.is_empty() {
+                self.out.send(Event::Applied { changed, ms: start.elapsed().as_millis() });
+            }
+        } else if j.force || e != self.complained {
+            self.out.send(Event::Failed(e.clone()));
+        }
+        self.complained = e;
+    }
+
+    fn monitor(&mut self, j: &Job, m: &Monitor, items: &[(&Layer, R, &Result<Found, String>)], cache: &mut Decoded) -> Result<Done, String> {
+        let mut h = DefaultHasher::new();
+        // Alles, was das Ergebnis beeinflusst
+        format!("1 {} {}x{} {:?} {items:?}", m.id, m.w, m.h, j.profile.background).hash(&mut h);
+        let file = self.store.render.join(format!("{:016x}.png", h.finish()));
+        let current = desktop::get_wallpaper(&m.id);
+        let ours = current.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&file.to_string_lossy()));
+        let restore = !j.force && self.last.get(&m.id) == Some(&file);
+        if restore {
+            // Schon gesetzt. Zeigt Windows etwas anderes, hat es ein anderes Programm geändert.
+            if ours || current.is_none() || !j.protect {
+                return Ok(Done::Nothing);
+            }
+            match self.guards.entry(m.id.clone()).or_default().ask(Instant::now()) {
+                Verdict::Restore => {}
+                Verdict::GiveUp => {
+                    self.out.send(Event::Failed(tf!("{}: Ein anderes Programm ändert das Wallpaper immer wieder – Schutz pausiert bis „Anwenden“", "{}: another program keeps changing the wallpaper – protection paused until “Apply”", m.name)));
+                    return Ok(Done::Nothing);
+                }
+                Verdict::Paused => return Ok(Done::Nothing),
+            }
+        } else {
+            self.guards.remove(&m.id);
+            if !j.force && file.exists() && ours {
+                self.last.insert(m.id.clone(), file);
+                return Ok(Done::Nothing);
+            }
+        }
+        if j.force || !file.exists() {
+            let [r, g, b] = j.profile.background;
+            let mut canvas = RgbaImage::from_pixel(m.w as u32, m.h as u32, Rgba([r, g, b, 255]));
+            for (l, area, f) in items {
+                let f = f.as_ref().map_err(|e| e.clone())?;
+                let key = (f.path.clone(), f.mtime, l.turns, l.mirror);
+                if cache.as_ref().is_none_or(|c| c.0 != key) {
+                    *cache = Some((key, render::load(&f.path, l.turns, l.mirror)?));
+                }
+                render::draw(&mut canvas, &cache.as_ref().unwrap().1, *area, l)?;
+            }
+            let tmp = file.with_extension("tmp");
+            write_png(&tmp, &canvas)?;
+            std::fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
+        }
+        // Steht hier schon ein Bild von WandWerk, ist ein fremdes nicht das von „vor WandWerk“
+        let first = !self.last.contains_key(&m.id);
+        if let Some(c) = current.filter(|c| first && !c.is_empty() && !render_dir_file(c, &self.store.render)) {
+            self.originals.insert(m.id.clone(), c);
+            let _ = std::fs::write(self.originals_file(), toml::to_string(&self.originals).unwrap_or_default());
+        }
+        desktop::set_wallpaper(&m.id, &file)?;
+        self.last.insert(m.id.clone(), file);
+        Ok(if restore { Done::Restored } else { Done::Set })
+    }
+
+    /// Zeigt der Monitor ein Bild von WandWerk, das ursprüngliche wieder setzen
+    fn back_to_original(&mut self, m: &Monitor) -> bool {
+        self.last.remove(&m.id);
+        let ours = desktop::get_wallpaper(&m.id).is_some_and(|c| render_dir_file(&c, &self.store.render));
+        let Some(o) = self.originals.get(&m.id).filter(|o| ours && Path::new(o).exists()) else { return false };
+        desktop::set_wallpaper(&m.id, Path::new(o)).is_ok()
+    }
+
+    fn restore(&mut self) {
+        let mut n = 0;
+        for m in desktop::monitors().unwrap_or_default() {
+            n += self.back_to_original(&m) as usize;
+        }
+        self.out.send(if n > 0 { Event::Applied { changed: n, ms: 0 } } else { Event::Failed(t!("Kein ursprüngliches Hintergrundbild gespeichert", "No original wallpaper saved").into()) });
+    }
+
+    /// Alte Bilder löschen: behalten werden die gesetzten (auch von abgesteckten Monitoren) und die 12 neuesten.
+    fn clean(&self) {
+        let keep: HashSet<&PathBuf> = self.last.values().collect();
+        let mut old: Vec<_> = std::fs::read_dir(&self.store.render)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| (e.metadata().and_then(|m| m.modified()).ok(), e.path()))
+            .filter(|(_, p)| p.extension().is_some_and(|x| x == "png" || x == "tmp") && !keep.contains(p))
+            .collect();
+        old.sort_by(|a, b| b.cmp(a));
+        for (_, p) in old.into_iter().skip(12) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn write_png(p: &Path, img: &RgbaImage) -> Result<(), String> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    let rgb: Vec<u8> = img.pixels().flat_map(|p| [p.0[0], p.0[1], p.0[2]]).collect();
+    let f = std::io::BufWriter::new(std::fs::File::create(p).map_err(|e| e.to_string())?);
+    PngEncoder::new_with_quality(f, CompressionType::Fast, FilterType::Adaptive)
+        .write_image(&rgb, img.width(), img.height(), image::ExtendedColorType::Rgb8)
+        .map_err(|e| e.to_string())
+}
+
+/// Rechen-Thread; bei mehreren wartenden Aufträgen zählt nur der neueste
+pub fn engine(out: Out, store: Store) -> Sender<Work> {
+    let (tx, rx) = channel::<Work>();
+    std::thread::spawn(move || {
+        desktop::init_thread();
+        let mut e = Engine { out, store, last: HashMap::new(), originals: HashMap::new(), complained: String::new(), guards: HashMap::new() };
+        e.originals = std::fs::read_to_string(e.originals_file()).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default();
+        while let Ok(first) = rx.recv() {
+            let (mut next, mut force, mut restore) = (first, false, false);
+            loop {
+                match &next {
+                    Work::Job(j) => force |= j.force && j.apply,
+                    Work::Restore => restore = true,
+                }
+                match rx.try_recv() {
+                    Ok(n) => next = n,
+                    Err(_) => break,
+                }
+            }
+            if restore {
+                e.restore();
+            }
+            if let Work::Job(mut j) = next {
+                j.force |= force;
+                e.job(&j);
+            }
+        }
+    });
+    tx
+}
+
+/// (Datei, Drehung, gespiegelt, unscharf)
+pub type ThumbKey = (PathBuf, u8, bool, bool);
+
+pub struct Thumb {
+    pub img: egui::ColorImage,
+    /// Originalgröße (nach Drehung)
+    pub size: (u32, u32),
+    pub mtime: u64,
+}
+
+pub fn thumbs(out: Out) -> Sender<ThumbKey> {
+    let (tx, rx) = channel::<ThumbKey>();
+    let rx: Arc<Mutex<Receiver<ThumbKey>>> = Arc::new(Mutex::new(rx));
+    for _ in 0..2 {
+        let (rx, out) = (rx.clone(), out.clone());
+        std::thread::spawn(move || {
+            loop {
+                let Ok(key) = rx.lock().unwrap().recv() else { return };
+                let load = || {
+                    let mtime = mtime(&key.0)?;
+                    let img = render::load(&key.0, key.1, key.2)?;
+                    let t = if key.3 { render::blurred(&img) } else { render::thumbnail(&img, 1600) };
+                    let c = egui::ColorImage::from_rgba_unmultiplied([t.width() as usize, t.height() as usize], t.as_raw());
+                    Ok(Thumb { img: c, size: img.dimensions(), mtime })
+                };
+                let result = load();
+                out.send(Event::Thumb { key, result });
+            }
+        });
+    }
+    tx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_stops_endless_fights() {
+        let (mut g, t) = (Guard::default(), Instant::now());
+        let at = |s| t + Duration::from_secs(s);
+        // seltene Änderungen werden immer zurückgesetzt
+        for i in 0..10 {
+            assert_eq!(g.ask(at(i * 60)), Verdict::Restore);
+        }
+        assert_eq!(g.ask(at(1000)), Verdict::Restore);
+        assert_eq!(g.ask(at(1010)), Verdict::Restore);
+        assert_eq!(g.ask(at(1020)), Verdict::Restore);
+        assert_eq!(g.ask(at(1030)), Verdict::GiveUp);
+        assert_eq!(g.ask(at(9999)), Verdict::Paused);
+    }
+
+    #[test]
+    fn folders() {
+        let d = std::env::temp_dir().join(format!("wandwerk-ordner-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for f in ["b.JPG", "a.png", "notiz.txt"] {
+            std::fs::write(d.join(f), "").unwrap();
+        }
+        let p = Profile { interval: 0, ..Default::default() };
+        let l = Layer { path: d.display().to_string(), folder: true, ..Default::default() };
+        let f = resolve(&l, &p, 0, 5, 0).unwrap();
+        assert_eq!((f.path.file_name().unwrap().to_str().unwrap(), f.count), ("a.png", 2));
+        assert_eq!(resolve(&l, &p, 1, 5, 0).unwrap().path, d.join("b.JPG"));
+        assert_eq!(salts(&[l.clone(), Layer::default(), l.clone()]), [0, 0, 1]);
+        std::fs::remove_dir_all(&d).unwrap();
+        assert!(resolve(&l, &p, 0, 5, 0).is_err());
+    }
+}

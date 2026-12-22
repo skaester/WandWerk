@@ -1,0 +1,236 @@
+//! Fertiges Hintergrundbild je Monitor in dessen exakter Auflösung berechnen.
+
+use crate::geometry::{self, R};
+use crate::model::{Fit, Layer};
+use fast_image_resize as fir;
+use image::{DynamicImage, ImageDecoder, ImageReader, Rgba, RgbaImage};
+use std::path::Path;
+
+pub const EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "bmp", "gif", "webp", "tif", "tiff", "jfif"];
+
+pub fn is_image(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// Bild laden; Kamera-Ausrichtung (EXIF), Drehung und Spiegelung sind danach eingerechnet.
+pub fn load(path: &Path, turns: u8, mirror: bool) -> Result<RgbaImage, String> {
+    let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.file_name().unwrap_or_default().to_string_lossy());
+    let rd = ImageReader::open(path).map_err(|e| err(&e))?.with_guessed_format().map_err(|e| err(&e))?;
+    let mut dec = rd.into_decoder().map_err(|e| err(&e))?;
+    let o = dec.orientation().ok();
+    let mut img = DynamicImage::from_decoder(dec).map_err(|e| err(&e))?;
+    if let Some(o) = o {
+        img.apply_orientation(o);
+    }
+    let img = match turns % 4 {
+        1 => img.rotate90(),
+        2 => img.rotate180(),
+        3 => img.rotate270(),
+        _ => img,
+    };
+    let img = if mirror { img.fliph() } else { img };
+    if img.width() == 0 || img.height() == 0 {
+        return Err(err(&t!("leeres Bild", "empty image")));
+    }
+    Ok(img.into_rgba8())
+}
+
+/// Ausschnitt `crop` (Pixel im Quellbild) auf `w`×`h` skalieren
+fn scale(src: &RgbaImage, crop: R, w: u32, h: u32) -> Result<RgbaImage, String> {
+    let mut out = RgbaImage::new(w, h);
+    let (sw, sh) = (src.width() as f64, src.height() as f64);
+    // Rundungsreste dürfen nicht über den Bildrand hinausragen
+    let (x, y) = (crop.x.clamp(0.0, sw - 1e-3), crop.y.clamp(0.0, sh - 1e-3));
+    let (cw, ch) = (crop.w.clamp(1e-3, sw - x), crop.h.clamp(1e-3, sh - y));
+    let o = fir::ResizeOptions::new().crop(x, y, cw, ch).resize_alg(fir::ResizeAlg::Convolution(fir::FilterType::Lanczos3));
+    fir::Resizer::new().resize(src, &mut out, &o).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+fn blit(canvas: &mut RgbaImage, img: &RgbaImage, x0: i64, y0: i64, clip: (i64, i64, i64, i64), light: u8) {
+    for y in y0.max(clip.1)..(y0 + img.height() as i64).min(clip.3) {
+        for x in x0.max(clip.0)..(x0 + img.width() as i64).min(clip.2) {
+            let mut s = img.get_pixel((x - x0) as u32, (y - y0) as u32).0;
+            if light < 255 {
+                for c in &mut s[..3] {
+                    *c = ((*c as u32 * light as u32 + 127) / 255) as u8;
+                }
+            }
+            let d = canvas.get_pixel_mut(x as u32, y as u32);
+            if s[3] == 255 {
+                *d = Rgba(s);
+            } else if s[3] > 0 {
+                let a = s[3] as u32;
+                for (d, s) in d.0.iter_mut().zip(s).take(3) {
+                    *d = ((s as u32 * a + *d as u32 * (255 - a) + 127) / 255) as u8;
+                }
+            }
+        }
+    }
+}
+
+/// Ebene auf die Leinwand eines Monitors zeichnen
+pub fn draw(canvas: &mut RgbaImage, img: &RgbaImage, area: R, l: &Layer) -> Result<(), String> {
+    let screen = R::new(0.0, 0.0, canvas.width() as f64, canvas.height() as f64);
+    let Some(clip) = area.intersect(screen) else { return Ok(()) };
+    if l.backdrop() {
+        draw(canvas, &blurred(img), area, &behind(l))?;
+    }
+    let px = |r: R| (r.x.round() as i64, r.y.round() as i64, (r.x + r.w).round() as i64, (r.y + r.h).round() as i64);
+    let c = px(clip);
+    let dst = geometry::place((img.width() as f64, img.height() as f64), area, l);
+    let whole = R::new(0.0, 0.0, img.width() as f64, img.height() as f64);
+    if l.fit == Fit::Tile {
+        let (w, h) = (dst.w.round().max(1.0) as i64, dst.h.round().max(1.0) as i64);
+        // Eine Kachel nie größer als nötig berechnen: dann wie ein einzelnes Bild behandeln
+        if w < 16384 && h < 16384 {
+            let tile = scale(img, whole, w as u32, h as u32)?;
+            let start = |o: f64, n: i64, c0: i64| c0 - (c0 - o.round() as i64).rem_euclid(n);
+            let mut y = start(dst.y, h, c.1);
+            while y < c.3 {
+                let mut x = start(dst.x, w, c.0);
+                while x < c.2 {
+                    blit(canvas, &tile, x, y, c, l.light());
+                    x += w;
+                }
+                y += h;
+            }
+            return Ok(());
+        }
+    }
+    let Some(vis) = dst.intersect(clip) else { return Ok(()) };
+    let v = px(vis);
+    let (w, h) = (v.2 - v.0, v.3 - v.1);
+    if w <= 0 || h <= 0 {
+        return Ok(());
+    }
+    let (fx, fy) = (img.width() as f64 / dst.w, img.height() as f64 / dst.h);
+    let crop = R::new((v.0 as f64 - dst.x) * fx, (v.1 as f64 - dst.y) * fy, w as f64 * fx, h as f64 * fy);
+    let part = scale(img, crop, w as u32, h as u32)?;
+    blit(canvas, &part, v.0, v.1, c, l.light());
+    Ok(())
+}
+
+/// Ebene, mit der das unscharfe Bild hinter dem eigentlichen gezeichnet wird
+pub fn behind(l: &Layer) -> Layer {
+    Layer { fit: Fit::Cover, zoom: 1.0, align: [0.0; 2], blur: false, ..l.clone() }
+}
+
+/// Kleine, stark weichgezeichnete Fassung zum Hochskalieren
+pub fn blurred(img: &RgbaImage) -> RgbaImage {
+    image::imageops::blur(&thumbnail(img, 96), 3.0)
+}
+
+/// Verkleinerte Fassung für die Vorschau
+pub fn thumbnail(img: &RgbaImage, max: u32) -> RgbaImage {
+    let k = (max as f64 / img.width().max(img.height()) as f64).min(1.0);
+    let (w, h) = ((img.width() as f64 * k).round().max(1.0), (img.height() as f64 * k).round().max(1.0));
+    scale(img, R::new(0.0, 0.0, img.width() as f64, img.height() as f64), w as u32, h as u32).unwrap_or_else(|_| img.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// links rot, rechts blau
+    fn two() -> RgbaImage {
+        RgbaImage::from_fn(200, 100, |x, _| if x < 100 { Rgba([255, 0, 0, 255]) } else { Rgba([0, 0, 255, 255]) })
+    }
+    fn canvas(w: u32, h: u32) -> RgbaImage {
+        RgbaImage::from_pixel(w, h, Rgba([0, 0, 0, 255]))
+    }
+    const RED: Rgba<u8> = Rgba([255, 0, 0, 255]);
+    const BLUE: Rgba<u8> = Rgba([0, 0, 255, 255]);
+    const BLACK: Rgba<u8> = Rgba([0, 0, 0, 255]);
+
+    #[test]
+    fn span_splits_across_monitors() {
+        // Gesamtbild 400×200 über zwei Monitore 200×200: links ganz rot, rechts ganz blau
+        for (off, want) in [(0.0, RED), (-200.0, BLUE)] {
+            let mut c = canvas(200, 200);
+            draw(&mut c, &two(), R::new(off, 0.0, 400.0, 200.0), &Layer::default()).unwrap();
+            for (x, y) in [(5, 0), (190, 199), (100, 100)] {
+                assert_eq!(*c.get_pixel(x, y), want);
+            }
+        }
+    }
+
+    #[test]
+    fn alignment_and_background() {
+        let l = Layer { align: [-1.0, 0.0], ..Default::default() };
+        let mut c = canvas(100, 100);
+        draw(&mut c, &two(), R::new(0.0, 0.0, 100.0, 100.0), &l).unwrap();
+        assert_eq!(*c.get_pixel(90, 50), RED);
+        let l = Layer { fit: Fit::Contain, ..Default::default() };
+        let mut c = canvas(100, 100);
+        draw(&mut c, &two(), R::new(0.0, 0.0, 100.0, 100.0), &l).unwrap();
+        assert_eq!((*c.get_pixel(50, 10), *c.get_pixel(10, 50), *c.get_pixel(90, 50)), (BLACK, RED, BLUE));
+    }
+
+    #[test]
+    fn dimming_and_blurred_border() {
+        let l = Layer { fit: Fit::Contain, blur: true, monitor: "x".into(), ..Default::default() };
+        let mut c = canvas(200, 200);
+        draw(&mut c, &two(), R::new(0.0, 0.0, 200.0, 200.0), &l).unwrap();
+        // Bild in der Mitte scharf, Rand oben gefüllt und an der Farbgrenze weich
+        assert_eq!(c.get_pixel(10, 100).0, [255, 0, 0, 255]);
+        assert!(c.get_pixel(5, 5).0[0] > 240 && c.get_pixel(195, 195).0[2] > 240);
+        let m = c.get_pixel(100, 10).0;
+        assert!(m[0] > 60 && m[2] > 60, "{m:?}");
+        draw(&mut c, &two(), R::new(0.0, 0.0, 200.0, 200.0), &Layer { dim: 0.4, ..l }).unwrap();
+        assert_eq!(c.get_pixel(10, 100).0, [153, 0, 0, 255]);
+    }
+
+    #[test]
+    fn zone_never_paints_outside() {
+        for fit in Fit::ALL {
+            let l = Layer { fit, zoom: 1.7, ..Default::default() };
+            let mut c = canvas(300, 100);
+            draw(&mut c, &two(), R::new(100.0, 10.0, 80.0, 50.0), &l).unwrap();
+            for (x, y, p) in c.enumerate_pixels() {
+                if !(100..180).contains(&x) || !(10..60).contains(&y) {
+                    assert_eq!(*p, BLACK, "{fit:?} {x},{y}");
+                }
+            }
+            assert_ne!(*c.get_pixel(140 + 20, 35), BLACK);
+        }
+    }
+
+    #[test]
+    fn tiles_repeat() {
+        let l = Layer { fit: Fit::Tile, zoom: 0.1, align: [-1.0, -1.0], ..Default::default() };
+        let mut c = canvas(100, 40);
+        draw(&mut c, &two(), R::new(0.0, 0.0, 100.0, 40.0), &l).unwrap();
+        for k in 0..5 {
+            assert_eq!(*c.get_pixel(k * 20 + 4, 5 + (k % 4) * 10), RED);
+            assert_eq!(*c.get_pixel(k * 20 + 15, 5 + (k % 4) * 10), BLUE);
+        }
+    }
+
+    #[test]
+    fn extreme_values_do_not_panic() {
+        let img = RgbaImage::from_pixel(1, 3000, RED);
+        for fit in Fit::ALL {
+            for zoom in [0.0, 0.05, 1.0, 20.0] {
+                for a in [-1.0, 0.3, 1.0] {
+                    let mut c = canvas(64, 37);
+                    draw(&mut c, &img, R::new(-13.3, -7.7, 111.1, 90.9), &Layer { fit, zoom, align: [a, a], ..Default::default() }).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn turning_and_mirroring() {
+        let d = std::env::temp_dir().join(format!("wandwerk-test-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("a.png");
+        two().save(&f).unwrap();
+        let r = load(&f, 1, false).unwrap();
+        assert_eq!((r.dimensions(), *r.get_pixel(5, 5)), ((100, 200), RED));
+        assert_eq!(*load(&f, 0, true).unwrap().get_pixel(0, 0), BLUE);
+        std::fs::write(&f, b"kaputt").unwrap();
+        assert!(load(&f, 0, false).is_err());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+}
