@@ -76,6 +76,9 @@ pub struct App {
     saved: Profile,
     /// Profil, für das zuletzt ein Anwenden ausgelöst wurde (für den „Anwenden“-Schalter)
     applied: Option<Profile>,
+    /// Bild-relevante Einstellungen beim letzten Anwenden (Zonen-Linien), damit auch deren
+    /// Änderung den „Aktualisieren“-Knopf bei abgeschalteter Automatik wieder aktiviert
+    applied_zones: Option<(bool, [u8; 3], u32)>,
     monitors: Vec<Monitor>,
     /// Alle von Windows gemeldeten Monitore, auch ignorierte (zum Wiederherstellen)
     all_mons: Vec<Monitor>,
@@ -193,7 +196,10 @@ impl App {
             thumb_tx: worker::thumbs(out.clone()),
             saved_settings: settings.clone(),
             saved: profile.clone(),
-            applied: None,
+            // Beim Start gilt das zuletzt gesetzte Hintergrundbild als aktuell → „Aktualisieren“ grau,
+            // bis etwas geändert wird oder sich das Monitor-Setup ändert
+            applied: Some(profile.clone()),
+            applied_zones: Some((settings.zone_lines, settings.zone_color, settings.zone_width)),
             profiles,
             profile,
             monitors: vec![],
@@ -487,6 +493,7 @@ impl App {
         if apply && fits {
             // Der „Anwenden“-Schalter wird grau: Für diesen Stand wurde ein Anwenden ausgelöst.
             self.applied = Some(self.profile.clone());
+            self.applied_zones = Some((self.settings.zone_lines, self.settings.zone_color, self.settings.zone_width));
         }
         let _ = self.work.send(Work::Job(Job { profile: self.profile.clone(), monitors: self.monitors.clone(), skipped: self.settings.skipped, apply: apply && fits, force, protect: self.settings.protect && self.policy.is_empty(), override_lock: self.settings.override_lock, zones: self.zones.clone(), zone_lines: self.settings.zone_lines, zone_color: self.settings.zone_color, zone_width: self.settings.zone_width }));
     }
@@ -546,6 +553,10 @@ impl App {
                     }
                     self.dark = dark;
                     self.desk = desk;
+                    // Ändert sich das Monitor-Setup und die Automatik ist aus, muss neu angewendet werden
+                    if setup_changed && !first && !self.settings.auto_apply {
+                        self.applied = None;
+                    }
                     if first || setup_changed || theme_changed || desk_changed {
                         self.auto_select();
                     } else {
@@ -610,6 +621,7 @@ impl App {
                     }
                     // Anwenden ist fehlgeschlagen: Schalter wieder aktiv, damit man es erneut versuchen kann
                     self.applied = None;
+                    self.applied_zones = None;
                     self.status = (e, Some(false));
                 }
                 Event::Thumb { key, result } => {
@@ -940,10 +952,19 @@ impl App {
                 // Bei abgeschalteter Automatik ein sichtbarer Knopf zum Anwenden
                 if !self.settings.auto_apply {
                     vsep(ui);
-                    if text_icon_button(ui, Icon::Check, t!("Aktualisieren", "Update"), true)
-                        .on_hover_text(t!("Einstellungen jetzt anwenden – Hintergrundbilder setzen (F5)", "Apply the settings now – set the wallpapers (F5)"))
-                        .clicked()
-                    {
+                    // Blau, wenn für den aktuellen Stand (Profil ODER Zonen-Linien) noch kein
+                    // Anwenden ausgelöst wurde; sonst grau
+                    let zones_now = (self.settings.zone_lines, self.settings.zone_color, self.settings.zone_width);
+                    let pending = self.applied.as_ref() != Some(&self.profile)
+                        || self.applied_zones != Some(zones_now);
+                    let fill = pending.then(|| accent(ui));
+                    let r = action_button(ui, Icon::Check, t!("Aktualisieren", "Update"), fill);
+                    let r = if pending {
+                        r.on_hover_text(t!("Einstellungen jetzt anwenden – Hintergrundbilder setzen (F5)", "Apply the settings now – set the wallpapers (F5)"))
+                    } else {
+                        r.on_hover_text(t!("Alles aktuell – es gibt nichts anzuwenden", "Everything is up to date – nothing to apply"))
+                    };
+                    if r.clicked() {
                         self.save();
                         self.send_job(true, true);
                         self.say(t!("Hintergrundbilder gesetzt", "Wallpapers set"));
