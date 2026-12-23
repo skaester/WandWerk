@@ -276,7 +276,7 @@ pub fn group<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
 pub fn modern_slider(ui: &mut Ui, v: &mut f32, range: std::ops::RangeInclusive<f32>, log: bool) -> egui::Response {
     let dark = ui.visuals().dark_mode;
     let acc = accent(ui);
-    let r = 9.0; // Radius des Knopfs
+    let r = 8.0; // Radius des Knopfs
     let (rect, mut resp) = ui.allocate_exact_size(vec2(ui.spacing().slider_width, 2.0 * r + 4.0), Sense::click_and_drag());
     let (min, max) = (*range.start(), *range.end());
     let lmin = min.max(1e-4).ln();
@@ -308,16 +308,14 @@ pub fn modern_slider(ui: &mut Ui, v: &mut f32, range: std::ops::RangeInclusive<f
     // Gefüllter Teil links bis zum Knopf (blau)
     let fill = Rect::from_min_max(pos2(rect.left(), cy - rail_h / 2.0), pos2(cx, cy + rail_h / 2.0));
     painter.rect_filled(fill, rail_h / 2.0, acc);
-    // Weicher Schatten unter dem Knopf
-    painter.circle_filled(pos2(cx, cy + 1.0), r + 0.5, Color32::from_black_alpha(if dark { 90 } else { 40 }));
-    // Knopf: weiß, dünner Rand; beim Überfahren/Ziehen blauer Rand
+    // Weicher Schatten unter dem Knopf (dezent)
+    painter.circle_filled(pos2(cx, cy + 0.8), r + 0.5, Color32::from_black_alpha(if dark { 70 } else { 30 }));
+    // Knopf wie bei myMagic: hohler Ring – Mitte in Hintergrundfarbe, heller Rand;
+    // beim Überfahren/Ziehen blauer Rand
     let active = resp.hovered() || resp.dragged();
-    let border = if active { acc } else if dark { Color32::from_rgb(0x8a, 0x8a, 0x8a) } else { Color32::from_rgb(0xbd, 0xbd, 0xbd) };
-    painter.circle(pos2(cx, cy), r, Color32::WHITE, Stroke::new(if active { 2.0 } else { 1.0 }, border));
-    // Beim Ziehen ein kleiner blauer Kern als Rückmeldung
-    if resp.dragged() {
-        painter.circle_filled(pos2(cx, cy), r * 0.45, acc);
-    }
+    let core = if dark { Color32::from_rgb(0x2b, 0x2b, 0x2b) } else { Color32::WHITE };
+    let ring = if active { acc } else if dark { Color32::from_rgb(0xb8, 0xb8, 0xb8) } else { Color32::from_rgb(0x9a, 0x9a, 0x9a) };
+    painter.circle(pos2(cx, cy), r, core, Stroke::new(if active { 2.0 } else { 1.5 }, ring));
     if active {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
