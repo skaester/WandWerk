@@ -110,6 +110,10 @@ pub struct App {
     work: Sender<Work>,
     rx: Receiver<Event>,
     out: Out,
+    /// Griff auf die systemweiten Tastenkürzel (hält den Hintergrund-Thread am Leben)
+    hotkeys: desktop::Hotkeys,
+    /// Welche Aktion wartet gerade auf einen Tastendruck (1..=4), sonst None
+    capture_hotkey: Option<u8>,
     tray: Option<tray::Tray>,
     hidden: bool,
     quitting: bool,
@@ -191,6 +195,21 @@ impl App {
         let profile = profiles.iter().find(|p| p.name == settings.profile).or(profiles.first()).cloned().unwrap_or_default();
         desktop::register_uri();
         worker::watch(out.clone(), store.clone());
+        // Systemweite Tastenkürzel: ausgelöste Kürzel kommen als Befehl zurück, auch wenn das Fenster zu ist
+        let hotkeys = {
+            let htx = out.tx.clone();
+            let hctx = out.ctx.clone();
+            desktop::start_hotkeys(move |id| {
+                let cmd = match id {
+                    1 => Cmd::NextImage,
+                    2 => Cmd::PrevImage,
+                    3 => Cmd::NextProfile,
+                    _ => Cmd::Apply,
+                };
+                let _ = htx.send(Event::Cmd(cmd));
+                hctx.request_repaint();
+            })
+        };
         let mut a = App {
             work: worker::engine(out.clone(), store.clone()),
             thumb_tx: worker::thumbs(out.clone()),
@@ -265,8 +284,11 @@ impl App {
             out,
             store,
             settings,
+            hotkeys,
+            capture_hotkey: None,
             _lock: lock,
         };
+        a.sync_hotkeys();
         if !bad.is_empty() {
             a.status = (bad.join(" · "), Some(false));
         }
@@ -366,6 +388,18 @@ impl App {
                 out.send(Event::Failed(tf!("Startmenü-Einträge: {e}", "Start menu entries: {e}")));
             }
         });
+    }
+
+    /// Systemweite Tastenkürzel neu registrieren (id: 1=Bild vor, 2=Bild zurück, 3=Profil, 4=Anwenden)
+    fn sync_hotkeys(&self) {
+        let h = &self.settings.hotkeys;
+        let mut v = vec![];
+        for (id, k) in [(1, h.next_image), (2, h.prev_image), (3, h.next_profile), (4, h.apply)] {
+            if let Some([mods, vk]) = k {
+                v.push((id, mods, vk));
+            }
+        }
+        self.hotkeys.set(v);
     }
 
     /// Profil öffnen; passt es zum angeschlossenen Setup, wird es auch angewendet
@@ -1383,8 +1417,20 @@ impl App {
         }
         let Some((k, r)) = self.canvas.iter().find(|(_, r)| r.contains(p)) else { return Some(Drop::Span) };
         let f = (p - r.min) / r.size();
+        let shift = self.out.ctx.input(|i| i.modifiers.shift);
+        // Teilbereiche (Monitor-Splitting) als Ablagefläche; mit Umschalt der ganze Monitor
+        if !shift
+            && let Some(&[c, rw]) = self.profile.splits.get(k)
+            && c as u16 * rw as u16 > 1
+        {
+            for cell in split_regions(c, rw) {
+                if f.x >= cell[0] && f.y >= cell[1] && f.x < cell[0] + cell[2] && f.y < cell[1] + cell[3] {
+                    return Some(Drop::Area(k.clone(), cell));
+                }
+            }
+        }
         // Zonen als Ablagefläche; mit Umschalt immer der ganze Monitor
-        if self.show_zones() && !self.out.ctx.input(|i| i.modifiers.shift) {
+        if self.show_zones() && !shift {
             let hit = self.zones.get(k).into_iter().flatten().filter(|z| f.x >= z[0] && f.y >= z[1] && f.x < z[0] + z[2] && f.y < z[1] + z[3]);
             if let Some(z) = hit.min_by(|a, b| (a[2] * a[3]).total_cmp(&(b[2] * b[3]))) {
                 return Some(Drop::Area(k.clone(), *z));
@@ -1797,7 +1843,28 @@ impl App {
                 p.rect_stroke(r, 0.0, Stroke::new(tw, col), StrokeKind::Inside);
             }
         }
-        if empty_hint && layers.is_empty() {
+        // Monitor-Splitting: Teilbereiche als feines Raster, leere Felder mit Bild-Symbol
+        let split = self.profile.splits.get(&m.key).copied().unwrap_or([1, 1]);
+        if split[0] as u16 * split[1] as u16 > 1 {
+            let gc = v.weak_text_color();
+            for i in 1..split[0] {
+                let x = screen.left() + screen.width() * i as f32 / split[0] as f32;
+                p.line_segment([pos2(x, screen.top()), pos2(x, screen.bottom())], Stroke::new(1.0, gc));
+            }
+            for j in 1..split[1] {
+                let y = screen.top() + screen.height() * j as f32 / split[1] as f32;
+                p.line_segment([pos2(screen.left(), y), pos2(screen.right(), y)], Stroke::new(1.0, gc));
+            }
+            if empty_hint {
+                for cell in split_regions(split[0], split[1]) {
+                    let used = layers.iter().any(|(_, l)| !l.is_span() && same_area(l.area, cell));
+                    if !used {
+                        let cc = screen.min + vec2((cell[0] + cell[2] / 2.0) * screen.width(), (cell[1] + cell[3] / 2.0) * screen.height());
+                        icons::paint(p, Rect::from_center_size(cc, Vec2::splat(18.0)), Icon::Picture, gc);
+                    }
+                }
+            }
+        } else if empty_hint && layers.is_empty() {
             let c = screen.center();
             icons::paint(p, Rect::from_center_size(c - vec2(0.0, 18.0), Vec2::splat(28.0)), Icon::Picture, v.weak_text_color());
             let g = p.layout(t!("Bild hierher ziehen", "Drag a picture here").into(), FontId::proportional(13.0), v.weak_text_color(), screen.width() - 12.0);
@@ -1954,6 +2021,25 @@ impl App {
             self.big_preview = Some(key.to_string());
             ui.close();
         }
+        let cur = self.profile.splits.get(key).copied().unwrap_or([1, 1]);
+        ui.menu_button(t!("Monitor teilen ▸", "Split monitor ▸"), |ui| {
+            ui.set_min_width(170.0);
+            hint(ui, t!("Teilt den Monitor in virtuelle Bereiche – jeder nimmt ein eigenes Bild auf.", "Splits the monitor into virtual areas – each takes its own picture."));
+            let opts: [(&str, [u8; 2]); 6] = [
+                (t!("Nicht teilen", "Do not split"), [1, 1]),
+                (t!("2 nebeneinander", "2 side by side"), [2, 1]),
+                (t!("3 nebeneinander", "3 side by side"), [3, 1]),
+                (t!("2 übereinander", "2 stacked"), [1, 2]),
+                (t!("2 × 2", "2 × 2"), [2, 2]),
+                (t!("3 × 2", "3 × 2"), [3, 2]),
+            ];
+            for (label, sp) in opts {
+                if ui.selectable_label(cur == sp, label).clicked() {
+                    self.set_split(key, sp);
+                    ui.close();
+                }
+            }
+        });
         if let Sel::Layer(i) = self.sel
             && i < self.profile.layers.len()
         {
@@ -2012,6 +2098,23 @@ impl App {
     }
 
     /// Farbfläche (Vollton/Verlauf) auf einen Monitor oder über alle legen.
+    /// Monitor in cols×rows Teilbereiche aufteilen (1×1 = keine Teilung mehr)
+    fn set_split(&mut self, key: &str, sp: [u8; 2]) {
+        if sp[0] as u16 * sp[1] as u16 <= 1 {
+            self.profile.splits.remove(key);
+        } else {
+            // Ein vorhandenes Vollbild in den ersten Teilbereich schieben, damit es nicht alles überdeckt
+            let first = split_regions(sp[0], sp[1])[0];
+            for l in &mut self.profile.layers {
+                if !l.is_span() && l.monitor == key && same_area(l.area, FULL) {
+                    l.area = first;
+                }
+            }
+            self.profile.splits.insert(key.to_string(), sp);
+        }
+        self.found.clear();
+    }
+
     fn add_fill(&mut self, target: Drop) {
         let col = [40, 70, 120];
         let l = match target {
@@ -2382,11 +2485,13 @@ impl App {
         if !l.fill {
         group(ui, t!("Anpassung", "Fit"), |ui| {
             combo(ui, "", &mut l.fit, &Fit::ALL, Fit::label);
-            let mut z = l.zoom * 100.0;
-            slider(ui, "Zoom", &mut z, 10.0..=500.0, 100.0, true);
-            // Nur echte Eingaben übernehmen, sonst entstehen Rundungs-„Änderungen“
-            if (z - l.zoom * 100.0).abs() > 0.01 {
-                l.zoom = z / 100.0;
+            if l.fit.scalable() {
+                let mut z = l.zoom * 100.0;
+                slider(ui, "Zoom", &mut z, 10.0..=500.0, 100.0, true);
+                // Nur echte Eingaben übernehmen, sonst entstehen Rundungs-„Änderungen“
+                if (z - l.zoom * 100.0).abs() > 0.01 {
+                    l.zoom = z / 100.0;
+                }
             }
             ui.horizontal(|ui| {
                 if icon_button(ui, Icon::Turn, t!("Um 90° drehen", "Rotate by 90°"), 30.0).clicked() {
@@ -2921,6 +3026,7 @@ impl App {
         if let Some(b) = self.settings_backup.take() {
             let theme_changed = self.settings.theme != b.theme;
             let shortcuts_changed = self.settings.shortcuts != b.shortcuts;
+            let hotkeys_changed = self.settings.hotkeys != b.hotkeys;
             self.settings = b;
             if theme_changed {
                 apply_theme(ctx, self.settings.theme);
@@ -2928,6 +3034,10 @@ impl App {
             if shortcuts_changed {
                 self.sync_shortcuts();
             }
+            if hotkeys_changed {
+                self.sync_hotkeys();
+            }
+            self.capture_hotkey = None;
             self.save_settings();
         }
     }
@@ -3242,8 +3352,91 @@ impl App {
                 }
             });
         }
+        self.hotkeys_group(ui);
         self.taskbar_group(ui);
         self.set_tray();
+    }
+
+    /// Einstellungsgruppe: systemweite Tastenkürzel (auch ohne offenes Fenster)
+    fn hotkeys_group(&mut self, ui: &mut Ui) {
+        // Im Aufnahme-Modus den nächsten Tastendruck einfangen (Esc bricht ab)
+        if let Some(action) = self.capture_hotkey {
+            let caught = ui.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
+                    _ => None,
+                })
+            });
+            if let Some((key, m)) = caught {
+                if key == egui::Key::Escape {
+                    self.capture_hotkey = None;
+                } else if let Some(vk) = vk_of(key) {
+                    let mut mods = 0u32;
+                    if m.ctrl || m.command {
+                        mods |= 0x0002;
+                    }
+                    if m.alt {
+                        mods |= 0x0001;
+                    }
+                    if m.shift {
+                        mods |= 0x0004;
+                    }
+                    let is_fn = (0x70..=0x7B).contains(&vk);
+                    // Ein Kürzel ohne Modifikator wäre global zu aufdringlich – außer F-Tasten
+                    if mods != 0 || is_fn {
+                        let hk = Some([mods, vk]);
+                        match action {
+                            1 => self.settings.hotkeys.next_image = hk,
+                            2 => self.settings.hotkeys.prev_image = hk,
+                            3 => self.settings.hotkeys.next_profile = hk,
+                            _ => self.settings.hotkeys.apply = hk,
+                        }
+                        self.capture_hotkey = None;
+                        self.sync_hotkeys();
+                    }
+                }
+            }
+        }
+        group(ui, t!("Globale Tastenkürzel", "Global keyboard shortcuts"), |ui| {
+            hint(ui, t!("Wirken systemweit, auch wenn das Fenster zu ist. Mindestens eine Zusatztaste (Strg/Alt/Umsch) nötig; F-Tasten gehen auch allein.", "Work system-wide, even when the window is closed. At least one modifier (Ctrl/Alt/Shift) is required; function keys also work on their own."));
+            let rows = [
+                (1u8, t!("Nächstes Bild", "Next picture"), self.settings.hotkeys.next_image),
+                (2, t!("Voriges Bild", "Previous picture"), self.settings.hotkeys.prev_image),
+                (3, t!("Nächstes Profil", "Next profile"), self.settings.hotkeys.next_profile),
+                (4, t!("Anwenden", "Apply"), self.settings.hotkeys.apply),
+            ];
+            let mut clear = None;
+            let mut capture = None;
+            for (id, label, hk) in rows {
+                ui.horizontal(|ui| {
+                    ui.add_sized([130.0, 20.0], egui::Label::new(label).halign(Align::LEFT));
+                    let txt = if self.capture_hotkey == Some(id) {
+                        t!("Taste drücken …", "Press a key …").to_string()
+                    } else {
+                        hotkey_text(hk)
+                    };
+                    if ui.add_sized([150.0, 24.0], egui::Button::new(txt)).clicked() {
+                        capture = Some(id);
+                    }
+                    if hk.is_some() && icon_button(ui, Icon::Reset, t!("Entfernen", "Remove"), 24.0).clicked() {
+                        clear = Some(id);
+                    }
+                });
+            }
+            if let Some(id) = capture {
+                self.capture_hotkey = Some(id);
+            }
+            if let Some(id) = clear {
+                match id {
+                    1 => self.settings.hotkeys.next_image = None,
+                    2 => self.settings.hotkeys.prev_image = None,
+                    3 => self.settings.hotkeys.next_profile = None,
+                    _ => self.settings.hotkeys.apply = None,
+                }
+                self.capture_hotkey = None;
+                self.sync_hotkeys();
+            }
+        });
     }
 
     fn page_powertoys(&mut self, ui: &mut Ui) {
@@ -3815,4 +4008,65 @@ fn align_grid(ui: &mut Ui, a: &mut [f32; 2]) {
 
 fn uri_encode(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// egui-Taste → Windows-Virtual-Key (nur sinnvoll belegbare Tasten)
+fn vk_of(key: egui::Key) -> Option<u32> {
+    use egui::Key::*;
+    let v = match key {
+        A => 0x41, B => 0x42, C => 0x43, D => 0x44, E => 0x45, F => 0x46, G => 0x47, H => 0x48,
+        I => 0x49, J => 0x4A, K => 0x4B, L => 0x4C, M => 0x4D, N => 0x4E, O => 0x4F, P => 0x50,
+        Q => 0x51, R => 0x52, S => 0x53, T => 0x54, U => 0x55, V => 0x56, W => 0x57, X => 0x58,
+        Y => 0x59, Z => 0x5A,
+        Num0 => 0x30, Num1 => 0x31, Num2 => 0x32, Num3 => 0x33, Num4 => 0x34,
+        Num5 => 0x35, Num6 => 0x36, Num7 => 0x37, Num8 => 0x38, Num9 => 0x39,
+        F1 => 0x70, F2 => 0x71, F3 => 0x72, F4 => 0x73, F5 => 0x74, F6 => 0x75, F7 => 0x76, F8 => 0x77,
+        F9 => 0x78, F10 => 0x79, F11 => 0x7A, F12 => 0x7B,
+        ArrowLeft => 0x25, ArrowUp => 0x26, ArrowRight => 0x27, ArrowDown => 0x28,
+        Space => 0x20, Enter => 0x0D, Tab => 0x09, Backspace => 0x08, Delete => 0x2E,
+        Insert => 0x2D, Home => 0x24, End => 0x23, PageUp => 0x21, PageDown => 0x22,
+        Minus => 0xBD, Plus | Equals => 0xBB,
+        _ => return None,
+    };
+    Some(v)
+}
+
+/// Name eines Virtual-Keys für die Anzeige
+fn vk_name(vk: u32) -> String {
+    match vk {
+        0x41..=0x5A => ((vk as u8) as char).to_string(),
+        0x30..=0x39 => ((vk as u8) as char).to_string(),
+        0x70..=0x7B => format!("F{}", vk - 0x6F),
+        0x25 => "←".into(), 0x26 => "↑".into(), 0x27 => "→".into(), 0x28 => "↓".into(),
+        0x20 => t!("Leer", "Space").into(), 0x0D => "Enter".into(), 0x09 => "Tab".into(),
+        0x08 => t!("Rück", "Backspace").into(), 0x2E => t!("Entf", "Del").into(),
+        0x2D => t!("Einfg", "Ins").into(), 0x24 => t!("Pos1", "Home").into(), 0x23 => "End".into(),
+        0x21 => t!("Bild↑", "PgUp").into(), 0x22 => t!("Bild↓", "PgDn").into(),
+        0xBD => "-".into(), 0xBB => "+".into(),
+        _ => "?".into(),
+    }
+}
+
+/// Tastenkürzel als Text, z. B. „Strg+Alt+N“
+fn hotkey_text(hk: Option<[u32; 2]>) -> String {
+    match hk {
+        None => t!("nicht belegt", "not set").to_string(),
+        Some([m, vk]) => {
+            let mut s = vec![];
+            if m & 0x0002 != 0 {
+                s.push(t!("Strg", "Ctrl").to_string());
+            }
+            if m & 0x0001 != 0 {
+                s.push("Alt".to_string());
+            }
+            if m & 0x0004 != 0 {
+                s.push(t!("Umsch", "Shift").to_string());
+            }
+            if m & 0x0008 != 0 {
+                s.push("Win".to_string());
+            }
+            s.push(vk_name(vk));
+            s.join("+")
+        }
+    }
 }

@@ -793,6 +793,76 @@ mod win {
     pub fn system_lang_is_german() -> bool {
         unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() & 0x3ff == 0x07 }
     }
+
+    /// Griff auf die systemweiten Tastenkürzel: ein eigener Thread hält die Registrierung.
+    pub struct Hotkeys {
+        tid: u32,
+        tx: std::sync::mpsc::Sender<Vec<(u32, u32, u32)>>,
+    }
+
+    impl Hotkeys {
+        /// Neue Belegung setzen: je Eintrag (id, Modifikatoren, Virtual-Key).
+        pub fn set(&self, keys: Vec<(u32, u32, u32)>) {
+            let _ = self.tx.send(keys);
+            unsafe {
+                let _ = PostThreadMessageW(self.tid, WM_APP, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    impl Drop for Hotkeys {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = PostThreadMessageW(self.tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    /// Systemweite Tastenkürzel registrieren; `fire` wird mit der id des ausgelösten Kürzels aufgerufen.
+    pub fn start_hotkeys(fire: impl Fn(u32) + Send + 'static) -> Hotkeys {
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<(u32, u32, u32)>>();
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel::<u32>();
+        std::thread::spawn(move || unsafe {
+            // Nachrichtenschlange des Threads erzwingen, damit PostThreadMessage ankommt
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
+            let _ = tid_tx.send(GetCurrentThreadId());
+            let mut ids: Vec<i32> = vec![];
+            loop {
+                let r = GetMessageW(&mut msg, None, 0, 0);
+                if r.0 <= 0 {
+                    break; // 0 = WM_QUIT, -1 = Fehler
+                }
+                if msg.message == WM_HOTKEY {
+                    fire(msg.wParam.0 as u32);
+                } else if msg.message == WM_APP {
+                    // jüngste Liste nehmen
+                    let mut latest = None;
+                    while let Ok(v) = rx.try_recv() {
+                        latest = Some(v);
+                    }
+                    if let Some(keys) = latest {
+                        for id in ids.drain(..) {
+                            let _ = UnregisterHotKey(None, id);
+                        }
+                        for (id, mods, vk) in keys {
+                            let m = HOT_KEY_MODIFIERS(mods | MOD_NOREPEAT.0);
+                            if RegisterHotKey(None, id as i32, m, vk).is_ok() {
+                                ids.push(id as i32);
+                            }
+                        }
+                    }
+                }
+            }
+            for id in ids.drain(..) {
+                let _ = UnregisterHotKey(None, id);
+            }
+        });
+        let tid = tid_rx.recv().unwrap_or(0);
+        Hotkeys { tid, tx }
+    }
 }
 
 #[cfg(not(windows))]
@@ -952,6 +1022,17 @@ mod sim {
     }
     pub fn system_lang_is_german() -> bool {
         !std::env::var("LANG").unwrap_or_default().starts_with("en")
+    }
+
+    /// Nachgestellt: globale Tastenkürzel gibt es nur unter Windows.
+    pub struct Hotkeys;
+    impl Hotkeys {
+        pub fn set(&self, keys: Vec<(u32, u32, u32)>) {
+            let _ = keys;
+        }
+    }
+    pub fn start_hotkeys(_fire: impl Fn(u32) + Send + 'static) -> Hotkeys {
+        Hotkeys
     }
 }
 

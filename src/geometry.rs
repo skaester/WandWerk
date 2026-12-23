@@ -29,12 +29,13 @@ impl R {
 /// Wo landet ein Bild der Größe `img` (nach Drehung) im Bereich `area`? Bei „Kacheln“ die erste Kachel.
 pub fn place(img: (f64, f64), area: R, l: &Layer) -> R {
     let (sx, sy) = (area.w / img.0, area.h / img.1);
-    let z = l.zoom.clamp(0.05, 20.0) as f64;
+    // „Zentriert“ ignoriert den Zoom und zeigt das Bild immer in Originalpixeln
+    let z = if l.fit == Fit::Center { 1.0 } else { l.zoom.clamp(0.05, 20.0) as f64 };
     let (w, h) = match l.fit {
         Fit::Cover => (img.0 * sx.max(sy), img.1 * sx.max(sy)),
         Fit::Contain => (img.0 * sx.min(sy), img.1 * sx.min(sy)),
         Fit::Stretch => (area.w, area.h),
-        Fit::Original | Fit::Tile => img,
+        Fit::Original | Fit::Tile | Fit::Center => img,
     };
     let (w, h) = (w * z, h * z);
     let at = |free: f64, a: f32| free / 2.0 * (1.0 + a.clamp(-1.0, 1.0) as f64);
@@ -243,6 +244,9 @@ mod tests {
         assert_eq!(place((100.0, 100.0), a, &l(Fit::Contain, 1.0, [1.0, 0.0])), R::new(100.0, 0.0, 100.0, 100.0));
         assert_eq!(place((10.0, 10.0), a, &l(Fit::Stretch, 1.0, [0.0; 2])), a);
         assert_eq!(place((10.0, 10.0), a, &l(Fit::Original, 2.0, [-1.0; 2])), R::new(0.0, 0.0, 20.0, 20.0));
+        // „Zentriert“: Originalpixel, mittig, Zoom wird ignoriert
+        let a2 = R::new(0.0, 0.0, 200.0, 200.0);
+        assert_eq!(place((100.0, 100.0), a2, &l(Fit::Center, 3.0, [0.0; 2])), R::new(50.0, 50.0, 100.0, 100.0));
     }
 
     #[test]

@@ -55,18 +55,25 @@ pub enum Fit {
     Stretch,
     Original,
     Tile,
+    /// Bild in Originalpixeln, mittig, ohne jede Skalierung (Zoom wird ignoriert)
+    Center,
 }
 
 impl Fit {
-    pub const ALL: [Fit; 5] = [Fit::Cover, Fit::Contain, Fit::Stretch, Fit::Original, Fit::Tile];
+    pub const ALL: [Fit; 6] = [Fit::Cover, Fit::Contain, Fit::Stretch, Fit::Original, Fit::Center, Fit::Tile];
     pub fn label(self) -> &'static str {
         match self {
             Fit::Cover => t!("Ausfüllen", "Fill"),
             Fit::Contain => t!("Einpassen", "Fit"),
             Fit::Stretch => t!("Strecken", "Stretch"),
             Fit::Original => t!("Originalgröße", "Original size"),
+            Fit::Center => t!("Zentriert (ohne Skalierung)", "Centered (no scaling)"),
             Fit::Tile => t!("Kacheln", "Tile"),
         }
+    }
+    /// Zoom-Regler sinnvoll? Bei „Zentriert“ nicht (immer 1:1).
+    pub fn scalable(self) -> bool {
+        self != Fit::Center
     }
 }
 
@@ -273,12 +280,22 @@ pub struct Profile {
     /// Eigene Anordnung fürs Gesamtbild; leer = wie in Windows
     pub places: Vec<Place>,
     pub layers: Vec<Layer>,
+    /// Monitor in virtuelle Teilbereiche aufteilen (Monitor-Schlüssel → [Spalten, Zeilen]); je eigenes Bild
+    #[serde(default)]
+    pub splits: std::collections::HashMap<String, [u8; 2]>,
 }
 
 impl Default for Profile {
     fn default() -> Self {
-        Profile { name: String::new(), auto: false, when: When::Always, background: [0, 0, 0], bezel: 0, real_size: false, interval: 30, shuffle: false, daily: None, desktop: None, setup: vec![], places: vec![], layers: vec![] }
+        Profile { name: String::new(), auto: false, when: When::Always, background: [0, 0, 0], bezel: 0, real_size: false, interval: 30, shuffle: false, daily: None, desktop: None, setup: vec![], places: vec![], layers: vec![], splits: std::collections::HashMap::new() }
     }
+}
+
+/// Teilbereiche (Bruchteile 0..1) eines Monitors bei `cols`×`rows` Aufteilung, zeilenweise.
+pub fn split_regions(cols: u8, rows: u8) -> Vec<[f32; 4]> {
+    let (c, r) = (cols.max(1), rows.max(1));
+    let (cw, rh) = (1.0 / c as f32, 1.0 / r as f32);
+    (0..r).flat_map(|y| (0..c).map(move |x| [x as f32 * cw, y as f32 * rh, cw, rh])).collect()
 }
 
 impl Profile {
@@ -496,6 +513,20 @@ pub mod tests {
     }
     fn prof(name: &str, setup: &[Monitor], when: When) -> Profile {
         Profile { name: name.into(), setup: setup.to_vec(), when, ..Default::default() }
+    }
+
+    #[test]
+    fn split_regions_tile_the_monitor() {
+        let two = split_regions(2, 1);
+        assert_eq!(two, vec![[0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 0.5, 1.0]]);
+        let grid = split_regions(2, 2);
+        assert_eq!(grid.len(), 4);
+        // Alle Teilflächen zusammen ergeben wieder die volle Fläche
+        let sum: f32 = grid.iter().map(|c| c[2] * c[3]).sum();
+        assert!((sum - 1.0).abs() < 1e-6);
+        assert_eq!(grid[3], [0.5, 0.5, 0.5, 0.5]);
+        // 0/0 wird auf mindestens 1×1 angehoben
+        assert_eq!(split_regions(0, 0), vec![[0.0, 0.0, 1.0, 1.0]]);
     }
 
     #[test]

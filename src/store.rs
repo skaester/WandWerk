@@ -73,6 +73,17 @@ pub struct Slot {
     pub profile: String,
 }
 
+/// Globale Tastenkürzel (systemweit, auch ohne offenes Fenster). Je Aktion [Modifikatoren, VK-Code]
+/// nach Windows-Konvention (MOD_* und Virtual-Key); None = nicht belegt.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct HotKeys {
+    pub next_image: Option<[u32; 2]>,
+    pub prev_image: Option<[u32; 2]>,
+    pub next_profile: Option<[u32; 2]>,
+    pub apply: Option<[u32; 2]>,
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Settings {
@@ -116,6 +127,8 @@ pub struct Settings {
     pub zone_color: [u8; 3],
     /// Breite der FancyZones-Trennlinien in Pixeln (0 = automatisch nach Monitorgröße)
     pub zone_width: u32,
+    /// Globale (systemweite) Tastenkürzel
+    pub hotkeys: HotKeys,
 }
 
 impl Default for Settings {
@@ -146,6 +159,7 @@ impl Default for Settings {
             zone_lines: false,
             zone_color: [255, 255, 255],
             zone_width: 0,
+            hotkeys: HotKeys::default(),
         }
     }
 }
