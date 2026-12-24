@@ -118,3 +118,13 @@ Neue Version veröffentlichen: `version` in `Cargo.toml` erhöhen, dann Tag `v<V
 
 - Profile und Einstellungen: `%APPDATA%\WandWerk`
 - Fertige Bilder: `%LOCALAPPDATA%\WandWerk\bilder`
+
+## Lizenz
+
+WandWerk steht unter der [MIT-Lizenz](LICENSE). Die verwendeten Open-Source-Pakete und ihre Lizenzen sind in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) aufgeführt; alle sind permissiv (vor allem MIT und Apache-2.0).
+Hintergrundbilder, die du selbst einlegst, unterliegen ihren eigenen Rechten – dafür bist du verantwortlich.
+
+WandWerk ist ein eigenständiges Programm und **nicht mit Microsoft verbunden oder von Microsoft unterstützt**.
+„Windows“, „PowerToys“ und „FancyZones“ sind Marken der Microsoft Corporation und werden hier nur beschreibend
+genannt. Die PowerToys werden nicht mitgeliefert, sondern auf Wunsch aus der offiziellen Quelle von Microsoft geladen.

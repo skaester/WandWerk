@@ -3,6 +3,8 @@ name = "wandwerk"
 version = "2.2.1"
 edition = "2024"
 description = "Hintergrundbilder passend zum Monitor-Setup"
+license = "MIT"
+repository = "https://github.com/skaester/WandWerk"
 
 [[bin]]
 name = "WandWerk"
