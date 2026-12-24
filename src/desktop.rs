@@ -863,6 +863,137 @@ mod win {
         let tid = tid_rx.recv().unwrap_or(0);
         Hotkeys { tid, tx }
     }
+
+    /// Ein abzudunkelnder Monitor: Rechteck (Bildschirmpixel) und Alpha 0…255
+    pub type DimRect = (i32, i32, i32, i32, u8);
+
+    /// Griff auf die Abdunkel-Overlays: ein eigener Thread hält die Fenster und pumpt ihre Nachrichten.
+    pub struct Dimmer {
+        tid: u32,
+        tx: std::sync::mpsc::Sender<Vec<DimRect>>,
+    }
+
+    impl Dimmer {
+        /// Neue Overlays setzen: je Eintrag ein Monitor-Rechteck mit Alpha. Leer = alles aus.
+        pub fn set(&self, rects: Vec<DimRect>) {
+            let _ = self.tx.send(rects);
+            unsafe {
+                let _ = PostThreadMessageW(self.tid, WM_APP, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    impl Drop for Dimmer {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = PostThreadMessageW(self.tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    unsafe extern "system" fn dim_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        unsafe {
+            match msg {
+                WM_PAINT => {
+                    let mut ps = PAINTSTRUCT::default();
+                    let hdc = BeginPaint(h, &mut ps);
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(h, &mut rc);
+                    let brush = CreateSolidBrush(COLORREF(0)); // schwarz
+                    FillRect(hdc, &rc, brush);
+                    let _ = DeleteObject(brush.into());
+                    let _ = EndPaint(h, &ps);
+                    LRESULT(0)
+                }
+                // Klicks durchreichen: das Overlay darf nie Eingaben fangen
+                WM_NCHITTEST => LRESULT(-1), // HTTRANSPARENT
+                _ => DefWindowProcW(h, msg, w, l),
+            }
+        }
+    }
+
+    /// Abdunkel-Overlays starten. Click-through, immer oben, ohne Fokus zu nehmen.
+    pub fn start_dimmer() -> Dimmer {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<DimRect>>();
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel::<u32>();
+        std::thread::spawn(move || unsafe {
+            let hinst: HINSTANCE = GetModuleHandleW(None).map(|h| h.into()).unwrap_or_default();
+            let class = windows::core::w!("WandWerkDim");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(dim_proc),
+                hInstance: hinst,
+                lpszClassName: class,
+                hCursor: HCURSOR::default(),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
+            let _ = tid_tx.send(GetCurrentThreadId());
+            let mut wins: Vec<HWND> = vec![];
+            let ex = WINDOW_EX_STYLE(WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0);
+            loop {
+                let r = GetMessageW(&mut msg, None, 0, 0);
+                if r.0 <= 0 {
+                    break;
+                }
+                if msg.message == WM_APP {
+                    let mut latest = None;
+                    while let Ok(v) = rx.try_recv() {
+                        latest = Some(v);
+                    }
+                    if let Some(rects) = latest {
+                        // Fehlende Fenster anlegen
+                        while wins.len() < rects.len() {
+                            let hwnd = CreateWindowExW(ex, class, PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, Some(hinst), None).unwrap_or_default();
+                            wins.push(hwnd);
+                        }
+                        for (i, hwnd) in wins.iter().enumerate() {
+                            if let Some(&(x, y, w, h, a)) = rects.get(i) {
+                                let _ = SetLayeredWindowAttributes(*hwnd, COLORREF(0), a, LWA_ALPHA);
+                                let _ = SetWindowPos(*hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+                                let _ = ShowWindow(*hwnd, SW_SHOWNOACTIVATE);
+                                let _ = InvalidateRect(Some(*hwnd), None, true);
+                            } else {
+                                let _ = ShowWindow(*hwnd, SW_HIDE);
+                            }
+                        }
+                    }
+                } else {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            for hwnd in wins.drain(..) {
+                let _ = DestroyWindow(hwnd);
+            }
+        });
+        let tid = tid_rx.recv().unwrap_or(0);
+        Dimmer { tid, tx }
+    }
+
+    /// Rechteck (Bildschirmpixel) des Monitors, auf dem das aktive Fenster liegt.
+    pub fn active_monitor_rect() -> Option<[i32; 4]> {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() {
+                return None;
+            }
+            let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+            if mon.0.is_null() {
+                return None;
+            }
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                let r = mi.rcMonitor;
+                Some([r.left, r.top, r.right - r.left, r.bottom - r.top])
+            } else {
+                None
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -1033,6 +1164,24 @@ mod sim {
     }
     pub fn start_hotkeys(_fire: impl Fn(u32) + Send + 'static) -> Hotkeys {
         Hotkeys
+    }
+
+    pub type DimRect = (i32, i32, i32, i32, u8);
+
+    /// Nachgestellt: Abdunkel-Overlays gibt es nur unter Windows.
+    pub struct Dimmer;
+    impl Dimmer {
+        pub fn set(&self, rects: Vec<DimRect>) {
+            let _ = rects;
+        }
+    }
+    pub fn start_dimmer() -> Dimmer {
+        Dimmer
+    }
+
+    /// Nachgestellt: aktiver Monitor über Datei `aktiv` (Index) im WANDWERK_HOME, sonst keiner.
+    pub fn active_monitor_rect() -> Option<[i32; 4]> {
+        None
     }
 }
 

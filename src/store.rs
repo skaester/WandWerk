@@ -129,6 +129,12 @@ pub struct Settings {
     pub zone_width: u32,
     /// Globale (systemweite) Tastenkürzel
     pub hotkeys: HotKeys,
+    /// Monitore abdunkeln (halbtransparentes Overlay je Monitor)
+    pub dim: bool,
+    /// Abdunkelung in Prozent (0…90)
+    pub dim_level: u8,
+    /// Nur die Monitore abdunkeln, auf denen gerade nicht das aktive Fenster liegt
+    pub dim_inactive: bool,
 }
 
 impl Default for Settings {
@@ -160,6 +166,9 @@ impl Default for Settings {
             zone_color: [255, 255, 255],
             zone_width: 0,
             hotkeys: HotKeys::default(),
+            dim: false,
+            dim_level: 40,
+            dim_inactive: false,
         }
     }
 }

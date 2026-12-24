@@ -114,6 +114,10 @@ pub struct App {
     hotkeys: desktop::Hotkeys,
     /// Welche Aktion wartet gerade auf einen Tastendruck (1..=4), sonst None
     capture_hotkey: Option<u8>,
+    /// Griff auf die Abdunkel-Overlays (hält den Overlay-Thread am Leben)
+    dimmer: desktop::Dimmer,
+    /// Zuletzt an den Dimmer gesendete Rechtecke, um unnötige Updates zu sparen
+    dim_last: Vec<desktop::DimRect>,
     tray: Option<tray::Tray>,
     hidden: bool,
     quitting: bool,
@@ -286,6 +290,8 @@ impl App {
             settings,
             hotkeys,
             capture_hotkey: None,
+            dimmer: desktop::start_dimmer(),
+            dim_last: vec![],
             _lock: lock,
         };
         a.sync_hotkeys();
@@ -400,6 +406,24 @@ impl App {
             }
         }
         self.hotkeys.set(v);
+    }
+
+    /// Abdunkel-Overlays an Einstellungen und Monitore anpassen (läuft auch bei zugeklapptem Fenster)
+    fn sync_dimmer(&mut self, ctx: &egui::Context) {
+        let rects = if self.settings.dim && !self.monitors.is_empty() {
+            let active = if self.settings.dim_inactive { desktop::active_monitor_rect() } else { None };
+            // Beim Abdunkeln der inaktiven Monitore regelmäßig prüfen, damit ein Fensterwechsel greift
+            if self.settings.dim_inactive {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+            dim_rects(&self.monitors, active, self.settings.dim_inactive, self.settings.dim_level)
+        } else {
+            vec![]
+        };
+        if rects != self.dim_last {
+            self.dim_last = rects.clone();
+            self.dimmer.set(rects);
+        }
     }
 
     /// Profil öffnen; passt es zum angeschlossenen Setup, wird es auch angewendet
@@ -1418,6 +1442,15 @@ impl App {
         let Some((k, r)) = self.canvas.iter().find(|(_, r)| r.contains(p)) else { return Some(Drop::Span) };
         let f = (p - r.min) / r.size();
         let shift = self.out.ctx.input(|i| i.modifiers.shift);
+        // Freie Teilbereiche (z. B. aus FancyZones) haben Vorrang; mit Umschalt der ganze Monitor
+        if !shift
+            && let Some(areas) = self.profile.split_areas.get(k)
+        {
+            let hit = areas.iter().filter(|a| f.x >= a[0] && f.y >= a[1] && f.x < a[0] + a[2] && f.y < a[1] + a[3]);
+            if let Some(a) = hit.min_by(|a, b| (a[2] * a[3]).total_cmp(&(b[2] * b[3]))) {
+                return Some(Drop::Area(k.clone(), *a));
+            }
+        }
         // Teilbereiche (Monitor-Splitting) als Ablagefläche; mit Umschalt der ganze Monitor
         if !shift
             && let Some(&[c, rw]) = self.profile.splits.get(k)
@@ -1845,7 +1878,20 @@ impl App {
         }
         // Monitor-Splitting: Teilbereiche als feines Raster, leere Felder mit Bild-Symbol
         let split = self.profile.splits.get(&m.key).copied().unwrap_or([1, 1]);
-        if split[0] as u16 * split[1] as u16 > 1 {
+        if let Some(areas) = self.profile.split_areas.get(&m.key) {
+            // Freie Bereiche (aus FancyZones): Umrisse und leere Felder markieren
+            let gc = v.weak_text_color();
+            for a in areas {
+                let r = Rect::from_min_size(screen.min + vec2(a[0] * screen.width(), a[1] * screen.height()), vec2(a[2] * screen.width(), a[3] * screen.height()));
+                p.rect_stroke(r.shrink(0.5), 0.0, Stroke::new(1.0, gc), StrokeKind::Inside);
+                if empty_hint {
+                    let used = layers.iter().any(|(_, l)| !l.is_span() && same_area(l.area, *a));
+                    if !used {
+                        icons::paint(p, Rect::from_center_size(r.center(), Vec2::splat(18.0)), Icon::Picture, gc);
+                    }
+                }
+            }
+        } else if split[0] as u16 * split[1] as u16 > 1 {
             let gc = v.weak_text_color();
             for i in 1..split[0] {
                 let x = screen.left() + screen.width() * i as f32 / split[0] as f32;
@@ -2021,9 +2067,11 @@ impl App {
             self.big_preview = Some(key.to_string());
             ui.close();
         }
-        let cur = self.profile.splits.get(key).copied().unwrap_or([1, 1]);
+        let has_areas = self.profile.split_areas.contains_key(key);
+        let cur = if has_areas { [0, 0] } else { self.profile.splits.get(key).copied().unwrap_or([1, 1]) };
+        let zone_count = self.zones.get(key).map_or(0, |z| z.len());
         ui.menu_button(t!("Monitor teilen ▸", "Split monitor ▸"), |ui| {
-            ui.set_min_width(170.0);
+            ui.set_min_width(190.0);
             hint(ui, t!("Teilt den Monitor in virtuelle Bereiche – jeder nimmt ein eigenes Bild auf.", "Splits the monitor into virtual areas – each takes its own picture."));
             let opts: [(&str, [u8; 2]); 6] = [
                 (t!("Nicht teilen", "Do not split"), [1, 1]),
@@ -2038,6 +2086,21 @@ impl App {
                     self.set_split(key, sp);
                     ui.close();
                 }
+            }
+            ui.separator();
+            let label = if zone_count > 1 {
+                tf!("Aus FancyZones übernehmen ({})", "Adopt from FancyZones ({})", zone_count)
+            } else {
+                t!("Aus FancyZones übernehmen", "Adopt from FancyZones").to_string()
+            };
+            let label = if has_areas { format!("✓ {label}") } else { label };
+            let r = ui.add_enabled(zone_count > 1, egui::Button::new(label));
+            if r.on_hover_text(t!("Übernimmt die FancyZones-Zonen dieses Monitors als deckungsgleiche Teilbereiche.", "Adopts this monitor's FancyZones zones as matching split areas.")).clicked() {
+                self.split_from_zones(key);
+                ui.close();
+            }
+            if zone_count <= 1 {
+                hint(ui, t!("Keine FancyZones-Zonen für diesen Monitor gefunden.", "No FancyZones zones found for this monitor."));
             }
         });
         if let Sel::Layer(i) = self.sel
@@ -2100,6 +2163,8 @@ impl App {
     /// Farbfläche (Vollton/Verlauf) auf einen Monitor oder über alle legen.
     /// Monitor in cols×rows Teilbereiche aufteilen (1×1 = keine Teilung mehr)
     fn set_split(&mut self, key: &str, sp: [u8; 2]) {
+        // Ein Raster ersetzt eine etwaige freie (FancyZones-)Aufteilung
+        self.profile.split_areas.remove(key);
         if sp[0] as u16 * sp[1] as u16 <= 1 {
             self.profile.splits.remove(key);
         } else {
@@ -2112,6 +2177,25 @@ impl App {
             }
             self.profile.splits.insert(key.to_string(), sp);
         }
+        self.found.clear();
+    }
+
+    /// Teilbereiche aus den FancyZones-Zonen des Monitors übernehmen (deckungsgleich)
+    fn split_from_zones(&mut self, key: &str) {
+        let Some(zones) = self.zones.get(key).filter(|z| z.len() > 1).cloned() else {
+            self.say(t!("Für diesen Monitor sind keine FancyZones-Zonen vorhanden.", "No FancyZones zones are available for this monitor."));
+            return;
+        };
+        self.profile.splits.remove(key);
+        // Ein vorhandenes Vollbild in die erste Zone schieben, damit es nicht alles überdeckt
+        if let Some(first) = zones.first() {
+            for l in &mut self.profile.layers {
+                if !l.is_span() && l.monitor == key && same_area(l.area, FULL) {
+                    l.area = *first;
+                }
+            }
+        }
+        self.profile.split_areas.insert(key.to_string(), zones);
         self.found.clear();
     }
 
@@ -3353,8 +3437,28 @@ impl App {
             });
         }
         self.hotkeys_group(ui);
+        self.dim_group(ui);
         self.taskbar_group(ui);
         self.set_tray();
+    }
+
+    /// Einstellungsgruppe: Monitore abdunkeln (Overlay je Monitor, wie DisplayFusions Monitor-Fading)
+    fn dim_group(&mut self, ui: &mut Ui) {
+        group(ui, t!("Monitore abdunkeln", "Dim monitors"), |ui| {
+            ui.checkbox(&mut self.settings.dim, t!("Monitore mit einem Overlay abdunkeln", "Dim monitors with an overlay"));
+            hint(ui, t!("Legt ein halbtransparentes Overlay über die Monitore – auch über Fenster. Gut gegen grelle Nebenmonitore.", "Places a semi-transparent overlay over the monitors – also over windows. Good against glaring secondary monitors."));
+            ui.add_enabled_ui(self.settings.dim, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(t!("Stärke", "Strength"));
+                    let mut lvl = self.settings.dim_level as f32;
+                    if modern_slider(ui, &mut lvl, 0.0..=90.0, false).changed() {
+                        self.settings.dim_level = lvl.round() as u8;
+                    }
+                    ui.label(format!("{} %", self.settings.dim_level));
+                });
+                ui.checkbox(&mut self.settings.dim_inactive, t!("Nur inaktive Monitore (ohne aktives Fenster)", "Only inactive monitors (without the active window)"));
+            });
+        });
     }
 
     /// Einstellungsgruppe: systemweite Tastenkürzel (auch ohne offenes Fenster)
@@ -3799,6 +3903,7 @@ impl eframe::App for App {
         }
         self.events();
         self.settle();
+        self.sync_dimmer(ctx);
         if tray::QUIT.swap(false, std::sync::atomic::Ordering::Relaxed) {
             self.quit();
         }

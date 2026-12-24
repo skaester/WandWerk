@@ -283,12 +283,35 @@ pub struct Profile {
     /// Monitor in virtuelle Teilbereiche aufteilen (Monitor-Schlüssel → [Spalten, Zeilen]); je eigenes Bild
     #[serde(default)]
     pub splits: std::collections::HashMap<String, [u8; 2]>,
+    /// Freie Teilbereiche (Bruchteile 0..1), z. B. aus FancyZones übernommen; hat Vorrang vor `splits`
+    #[serde(default)]
+    pub split_areas: std::collections::HashMap<String, Vec<[f32; 4]>>,
 }
 
 impl Default for Profile {
     fn default() -> Self {
-        Profile { name: String::new(), auto: false, when: When::Always, background: [0, 0, 0], bezel: 0, real_size: false, interval: 30, shuffle: false, daily: None, desktop: None, setup: vec![], places: vec![], layers: vec![], splits: std::collections::HashMap::new() }
+        Profile { name: String::new(), auto: false, when: When::Always, background: [0, 0, 0], bezel: 0, real_size: false, interval: 30, shuffle: false, daily: None, desktop: None, setup: vec![], places: vec![], layers: vec![], splits: std::collections::HashMap::new(), split_areas: std::collections::HashMap::new() }
     }
+}
+
+/// Welche Monitore abzudunkeln sind: (x, y, w, h, Alpha 0…255). `active` = Rechteck des aktiven
+/// Monitors; bei `inactive` werden alle außer diesem abgedunkelt, sonst alle.
+pub fn dim_rects(mons: &[Monitor], active: Option<[i32; 4]>, inactive: bool, level: u8) -> Vec<(i32, i32, i32, i32, u8)> {
+    let a = ((level.min(90) as f32 / 100.0) * 255.0).round() as u8;
+    if a == 0 {
+        return vec![];
+    }
+    mons.iter()
+        .filter_map(|m| {
+            let dim = if inactive {
+                // Ohne bekannten aktiven Monitor nichts abdunkeln (sonst evtl. den Arbeitsmonitor)
+                active.is_some_and(|r| !(m.x == r[0] && m.y == r[1]))
+            } else {
+                true
+            };
+            dim.then_some((m.x, m.y, m.w, m.h, a))
+        })
+        .collect()
 }
 
 /// Teilbereiche (Bruchteile 0..1) eines Monitors bei `cols`×`rows` Aufteilung, zeilenweise.
@@ -513,6 +536,27 @@ pub mod tests {
     }
     fn prof(name: &str, setup: &[Monitor], when: When) -> Profile {
         Profile { name: name.into(), setup: setup.to_vec(), when, ..Default::default() }
+    }
+
+    #[test]
+    fn dim_rects_pick_the_right_monitors() {
+        let a = mon("DELA", "1", 0, 1920, 1080);
+        let mut b = mon("DELB", "2", 1920, 2560, 1440);
+        b.y = -200;
+        let mons = vec![a.clone(), b.clone()];
+        // Alle abdunkeln (level 40 → alpha 102)
+        let all = dim_rects(&mons, None, false, 40);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0], (0, 0, 1920, 1080, 102));
+        assert_eq!(all[1].4, 102);
+        // Nur inaktive: aktiver Monitor ist A → nur B abdunkeln
+        let only_b = dim_rects(&mons, Some([0, 0, 1920, 1080]), true, 40);
+        assert_eq!(only_b.len(), 1);
+        assert_eq!(only_b[0].0, 1920);
+        // Inaktiv-Modus ohne bekannten aktiven Monitor: nichts
+        assert!(dim_rects(&mons, None, true, 40).is_empty());
+        // Stärke 0 → nichts
+        assert!(dim_rects(&mons, None, false, 0).is_empty());
     }
 
     #[test]
