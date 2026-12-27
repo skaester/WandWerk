@@ -170,7 +170,8 @@ pub struct App {
     export_dir: Option<PathBuf>,
     /// Zuletzt geprüfte Minute für den Tagesplan (Stunde, Minute)
     sched_min: Option<(u8, u8)>,
-    /// Stand der Einstellungen beim Öffnen des Fensters – für „Verwerfen“
+    /// Stand der Einstellungen beim Öffnen des Fensters – um beim Schließen zu erkennen,
+    /// ob die Zonen-Linien o. Ä. ein Neuzeichnen brauchen
     settings_backup: Option<Settings>,
     moving: Option<Moving>,
     /// Maßstab und Bildschirmposition des Punkts (0, 0) der Anordnung
@@ -3019,8 +3020,6 @@ impl App {
         }
         let mut open = true;
         // Fenster frei vergrößerbar; Größe bleibt zwischen den Aufrufen erhalten
-        let mut keep = false;
-        let mut discard = false;
         egui::Window::new(t!("Einstellungen", "Settings"))
             .open(&mut open)
             .collapsible(false)
@@ -3037,10 +3036,8 @@ impl App {
                     }
                 });
                 ui.separator();
-                // Inhalt scrollt; die Fußzeile mit „Übernehmen“/„Verwerfen“ bleibt sichtbar
-                let foot = 46.0;
-                let body = (ui.available_height() - foot).max(140.0);
-                egui::ScrollArea::vertical().max_height(body).auto_shrink([false, false]).show(ui, |ui| {
+                // Alle Änderungen werden sofort übernommen; es gibt keine Fußzeile zum Bestätigen.
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     ui.set_width(ui.available_width() - 6.0);
                     match page {
                         Page::General => self.page_general(ui),
@@ -3053,45 +3050,11 @@ impl App {
                         }
                     }
                 });
-                ui.separator();
-                // Nur einfärben, wenn seit dem Öffnen etwas geändert wurde (ohne Hintergrund-Felder
-                // wie Update-Zeitstempel, Diashow-Index, zuletzt benutztes Profil …)
-                let stable = |s: &Settings| {
-                    let mut s = s.clone();
-                    s.update_checked = 0;
-                    s.skipped = 0;
-                    s.profile.clear();
-                    s.library.clear();
-                    s.last_used.clear();
-                    s.inches.clear();
-                    s.seen_intro = false;
-                    s
-                };
-                let changed = self.settings_backup.as_ref().map(stable) != Some(stable(&self.settings));
-                let blue = changed.then(|| accent(ui));
-                let red = changed.then(|| Color32::from_rgb(200, 64, 56));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if action_button(ui, Icon::Check, t!("Übernehmen", "Apply"), blue).clicked() {
-                        keep = true;
-                    }
-                    if action_button(ui, Icon::Close, t!("Verwerfen", "Discard"), red).clicked() {
-                        discard = true;
-                    }
-                });
             });
         // Felder, die das fertige Bild beeinflussen (für sofortiges Neuzeichnen beim Schließen)
         let render_keys = |s: &Settings| (s.zone_lines, s.zone_color, s.zone_width);
         let before = self.settings_backup.as_ref().map(render_keys);
-        if discard {
-            self.discard_settings(ctx);
-            open = false;
-        }
-        if keep {
-            self.settings_backup = None;
-            self.save_settings();
-            open = false;
-        }
-        // Schließen über das Fensterkreuz behält die Änderungen
+        // Schließen über das Fensterkreuz – die Änderungen sind bereits übernommen
         if !open {
             self.settings_backup = None;
             self.save_settings();
@@ -3102,27 +3065,6 @@ impl App {
             }
         } else {
             self.page = Some(page);
-        }
-    }
-
-    /// „Verwerfen“: Einstellungen auf den Stand beim Öffnen zurücksetzen
-    fn discard_settings(&mut self, ctx: &egui::Context) {
-        if let Some(b) = self.settings_backup.take() {
-            let theme_changed = self.settings.theme != b.theme;
-            let shortcuts_changed = self.settings.shortcuts != b.shortcuts;
-            let hotkeys_changed = self.settings.hotkeys != b.hotkeys;
-            self.settings = b;
-            if theme_changed {
-                apply_theme(ctx, self.settings.theme);
-            }
-            if shortcuts_changed {
-                self.sync_shortcuts();
-            }
-            if hotkeys_changed {
-                self.sync_hotkeys();
-            }
-            self.capture_hotkey = None;
-            self.save_settings();
         }
     }
 
