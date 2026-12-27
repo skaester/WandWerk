@@ -2,7 +2,6 @@
 
 Hintergrundbilder für jedes Monitor-Setup: Bilder per Drag & Drop auf virtuelle Monitore legen, zurechtrücken,
 fertig. Beim An- oder Abstecken von Monitoren wechselt WandWerk von selbst zum passenden Profil.
-Oberfläche auf Deutsch oder Englisch, im Stil von StartFolge und myMagic.
 
 ![Oberfläche](docs/oberflaeche.png)
 
