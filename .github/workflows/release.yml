@@ -25,4 +25,7 @@ jobs:
         run: installer/build.sh
         env:
           NOTES: ${{ github.event.head_commit.message }}
-      - run: gh release create "$TAG" dist/WandWerk-Setup-*.exe dist/WandWerk-*.zip dist/latest.json --generate-notes
+      # Release anlegen; existiert es schon (z. B. im Browser erstellt), nur die Dateien anhängen
+      - run: |
+          gh release create "$TAG" dist/WandWerk-Setup-*.exe dist/WandWerk-*.zip dist/latest.json --generate-notes \
+            || gh release upload "$TAG" dist/WandWerk-Setup-*.exe dist/WandWerk-*.zip dist/latest.json --clobber
