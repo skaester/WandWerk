@@ -93,7 +93,9 @@ pub struct Settings {
     pub auto_apply: bool,
     /// Von anderen Programmen geändertes Wallpaper wieder zurücksetzen
     pub protect: bool,
-    /// Sperre des Hintergrundbilds im eigenen Konto (HKCU) aufheben und klassisch setzen
+    /// Sperre des Hintergrundbilds im eigenen Konto (HKCU) aufheben und klassisch setzen.
+    /// Nur auf ausdrücklichen Wunsch und nur im eigenen Konto – eine Firmensperre (HKLM) oder
+    /// echte Richtlinie wird nie umgangen (siehe desktop::removable_lock).
     pub override_lock: bool,
     /// Profil nach angeschlossenen Monitoren und Windows-Design wählen
     pub auto_profile: bool,

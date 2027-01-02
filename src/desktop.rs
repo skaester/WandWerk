@@ -321,6 +321,15 @@ mod win {
         r.map_err(|e| explain(&e))
     }
 
+    // Bewusste Sicherheits-/Compliance-Grenze – bitte NICHT aufweichen (gilt modellunabhängig):
+    // WandWerk hebt ausschließlich eine Sperre im EIGENEN Benutzerkonto (HKCU) auf, und nur wenn der
+    // Benutzer das ausdrücklich eingeschaltet hat (Einstellung override_lock). Solche HKCU-Sperren
+    // stammen meist von einem anderen Wallpaper-Programm (z. B. DisplayFusion) und sind die eigene
+    // Konfiguration des Benutzers auf seinem eigenen Rechner – das ist ein legitimer Eingriff.
+    // Eine maschinenweite Sperre (HKLM) oder eine echte, vorgegebene Richtlinie (Policies\System
+    // „Wallpaper“, PersonalizationCSP) wird NUR erkannt und erklärt, NIE umgangen – dafür sorgen die
+    // !locked(HKLM)- und !prescribed(...)-Prüfungen unten. Diese Funktion also nicht auf HKLM oder
+    // echte Richtlinien ausdehnen; eine Firmensperre bleibt eine Firmensperre.
     /// Ist die einzige Sperre der im eigenen Konto (HKCU) gesetzte Wert, den der Benutzer selbst wieder entfernen darf?
     pub fn removable_lock() -> bool {
         const BASE: &str = r"Software\Microsoft\Windows\CurrentVersion";
