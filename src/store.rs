@@ -95,7 +95,7 @@ pub struct Settings {
     pub protect: bool,
     /// Sperre des Hintergrundbilds im eigenen Konto (HKCU) aufheben und klassisch setzen.
     /// Nur auf ausdrücklichen Wunsch und nur im eigenen Konto – eine Firmensperre (HKLM) oder
-    /// echte Richtlinie wird nie umgangen (siehe desktop::removable_lock).
+    /// vorgegebenes Bild wird nicht übergangen (siehe desktop::removable_lock).
     pub override_lock: bool,
     /// Profil nach angeschlossenen Monitoren und Windows-Design wählen
     pub auto_profile: bool,
@@ -375,9 +375,11 @@ impl Store {
             // Einstellungen zuerst, aber nur wenn sie lesbar sind
             let es = tmp.join("einstellungen.toml");
             if let Ok(t) = std::fs::read_to_string(&es)
-                && toml::from_str::<Settings>(&t).is_ok()
+                && let Ok(mut s) = toml::from_str::<Settings>(&t)
             {
-                let _ = write_atomic(&self.dir.join("einstellungen.toml"), &t);
+                // Die Update-Quelle bestimmt, welches Setup still installiert wird: nie aus einer Datei übernehmen
+                s.update_source = self.settings().update_source;
+                let _ = self.save_settings(&s);
             }
             let mut n = 0;
             for toml in find_all(&tmp, "profil.toml") {
@@ -455,11 +457,19 @@ fn zip_dir(src: &Path, zip_path: &Path) -> Result<(), String> {
 }
 
 /// Eine ZIP-Datei nach `dest` entpacken; Pfade mit „..“ werden übersprungen.
+/// Grenze gegen präparierte Dateien: das 20-Fache der ZIP-Größe, mindestens 1 GiB (Bilder schrumpfen in ZIPs kaum).
 fn unzip(zip_path: &Path, dest: &Path) -> Result<(), String> {
+    let size = std::fs::metadata(zip_path).map_err(|e| format!("{}: {e}", zip_path.display()))?.len();
+    unzip_max(zip_path, dest, size.saturating_mul(20).max(1 << 30))
+}
+
+/// Gezählt wird, was wirklich entpackt wird; die Größenangaben in der ZIP-Datei könnten falsch sein.
+fn unzip_max(zip_path: &Path, dest: &Path, max: u64) -> Result<(), String> {
+    let mut left = max;
     let file = std::fs::File::open(zip_path).map_err(|e| format!("{}: {e}", zip_path.display()))?;
     let mut ar = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     for i in 0..ar.len() {
-        let mut f = ar.by_index(i).map_err(|e| e.to_string())?;
+        let f = ar.by_index(i).map_err(|e| e.to_string())?;
         let Some(name) = f.enclosed_name() else { continue };
         let out = dest.join(name);
         if f.is_dir() {
@@ -468,9 +478,9 @@ fn unzip(zip_path: &Path, dest: &Path) -> Result<(), String> {
             if let Some(par) = out.parent() {
                 std::fs::create_dir_all(par).map_err(|e| e.to_string())?;
             }
-            let mut buf = Vec::new();
-            f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-            std::fs::write(&out, buf).map_err(|e| format!("{}: {e}", out.display()))?;
+            let mut to = std::fs::File::create(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+            let n = std::io::copy(&mut f.take(left.saturating_add(1)), &mut to).map_err(|e| format!("{}: {e}", out.display()))?;
+            left = left.checked_sub(n).ok_or_else(|| t!("Die ZIP-Datei ist entpackt zu groß", "The ZIP file is too large when unpacked").to_string())?;
         }
     }
     Ok(())
@@ -602,5 +612,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[test]
+    fn restore_keeps_update_source() {
+        let d = std::env::temp_dir().join(format!("wandwerk-quelle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let store = |n: &str| {
+            let dir = d.join(n);
+            std::fs::create_dir_all(dir.join("profile")).unwrap();
+            Store { dir: dir.clone(), render: dir }
+        };
+        let (bad, own) = (store("fremd"), store("eigen"));
+        bad.save(&Profile { name: "X".into(), ..Default::default() }).unwrap();
+        bad.save_settings(&Settings { update_source: "https://boese.example/latest.json".into(), skipped: 5, ..Default::default() }).unwrap();
+        let zip = d.join("sicherung.zip");
+        bad.backup_all(&zip).unwrap();
+        for src in ["", "https://firma.example/latest.json"] {
+            own.save_settings(&Settings { update_source: src.into(), ..Default::default() }).unwrap();
+            own.restore_all(&zip).unwrap();
+            assert_eq!(own.settings().update_source, src);
+            assert_eq!(own.settings().skipped, 5);
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn unzip_is_limited() {
+        let d = std::env::temp_dir().join(format!("wandwerk-grenze-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("in")).unwrap();
+        for n in ["a", "b"] {
+            std::fs::write(d.join("in").join(n), [0u8; 1000]).unwrap();
+        }
+        let zip = d.join("x.zip");
+        zip_dir(&d.join("in"), &zip).unwrap();
+        assert!(unzip_max(&zip, &d.join("out"), 2000).is_ok());
+        assert!(unzip_max(&zip, &d.join("out"), 1999).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
 }

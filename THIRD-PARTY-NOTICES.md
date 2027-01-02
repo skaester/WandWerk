@@ -1,13 +1,14 @@
 # Fremd-Lizenzen / Third-party notices
 
-WandWerk nutzt die folgenden Open-Source-Pakete (Rust-Crates). Jedes steht unter der
-jeweils genannten Lizenz; die vollständigen Lizenztexte liegen im jeweiligen Projekt
-(crates.io / Quell-Repository). Die Liste umfasst den gesamten Abhängigkeitsgraphen
-inkl. Bau- und Testabhängigkeiten – nicht alle landen zwingend in der ausgelieferten
-Windows-Datei. Alle verwendeten Lizenzen sind permissiv (vor allem MIT und Apache-2.0);
-wo ein Paket mehrere Lizenzen zur Wahl stellt, nutzt WandWerk die permissive Variante.
+WandWerk nutzt die folgenden Open-Source-Pakete (Rust-Crates) unter der jeweils genannten Lizenz. Die Liste umfasst den
+gesamten Abhängigkeitsgraphen samt Bau-, Test- und Linux-Abhängigkeiten; nicht alle stecken im Windows-Programm.
+Die vollständigen Lizenztexte der ausgelieferten Pakete liegen Setup und ZIP als `LIZENZEN.txt` bei.
 
-Die gebündelten Schriftarten von egui stehen unter OFL-1.1 bzw. der Ubuntu-Font-Lizenz.
+Die meisten Lizenzen sind permissiv (vor allem MIT und Apache-2.0). Ausnahme: `option-ext` steht unter MPL-2.0; es wird
+unverändert verwendet, sein Quellcode liegt auf <https://crates.io/crates/option-ext>. Stehen mehrere Lizenzen zur Wahl,
+nutzt WandWerk die permissive. Die Schriftarten von egui stehen unter OFL-1.1, Ubuntu-Font-Lizenz und MIT.
+
+Erzeugt mit `installer/lizenzen.py --liste`.
 
 | Paket | Version | Lizenz |
 |-------|---------|--------|
@@ -26,7 +27,6 @@ Die gebündelten Schriftarten von egui stehen unter OFL-1.1 bzw. der Ubuntu-Font
 | allocator-api2 | 0.2.22 | MIT OR Apache-2.0 |
 | android-activity | 0.6.2 | MIT OR Apache-2.0 |
 | android_system_properties | 0.1.7 | MIT OR Apache-2.0 |
-| arbitrary | 1.5.0 | MIT OR Apache-2.0 |
 | arboard | 3.7.0 | MIT OR Apache-2.0 |
 | arrayref | 0.3.9 | BSD-2-Clause |
 | arrayvec | 0.7.9 | MIT OR Apache-2.0 |
@@ -51,11 +51,11 @@ Die gebündelten Schriftarten von egui stehen unter OFL-1.1 bzw. der Ubuntu-Font
 | autocfg | 1.5.2 | Apache-2.0 OR MIT |
 | bit-set | 0.10.0 | Apache-2.0 OR MIT |
 | bit-vec | 0.9.1 | Apache-2.0 OR MIT |
-| bitflags | 2.13.2 | MIT OR Apache-2.0 |
 | bitflags | 1.3.2 | MIT/Apache-2.0 |
+| bitflags | 2.13.2 | MIT OR Apache-2.0 |
 | block-buffer | 0.12.3 | MIT OR Apache-2.0 |
-| block2 | 0.6.2 | MIT |
 | block2 | 0.5.1 | MIT |
+| block2 | 0.6.2 | MIT |
 | blocking | 1.7.0 | Apache-2.0 OR MIT |
 | bumpalo | 3.20.4 | MIT OR Apache-2.0 |
 | bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT |
@@ -78,6 +78,7 @@ Die gebündelten Schriftarten von egui stehen unter OFL-1.1 bzw. der Ubuntu-Font
 | color_quant | 1.1.0 | MIT |
 | concurrent-queue | 2.5.0 | Apache-2.0 OR MIT |
 | const-oid | 0.10.3 | Apache-2.0 OR MIT |
+| constant_time_eq | 0.6.2 | CC0-1.0 OR MIT-0 OR Apache-2.0 |
 | core-foundation | 0.9.4 | MIT OR Apache-2.0 |
 | core-foundation-sys | 0.8.7 | MIT OR Apache-2.0 |
 | core-graphics | 0.23.2 | MIT OR Apache-2.0 |
@@ -89,7 +90,6 @@ Die gebündelten Schriftarten von egui stehen unter OFL-1.1 bzw. der Ubuntu-Font
 | crunchy | 0.2.4 | MIT |
 | crypto-common | 0.2.2 | MIT OR Apache-2.0 |
 | cursor-icon | 1.2.0 | MIT OR Apache-2.0 OR Zlib |
-| derive_arbitrary | 1.5.0 | MIT OR Apache-2.0 |
 | digest | 0.11.3 | MIT OR Apache-2.0 |
 | dirs | 7.0.0 | MIT OR Apache-2.0 |
 | dirs-sys | 0.5.0 | MIT OR Apache-2.0 |
@@ -174,9 +174,9 @@ Die gebündelten Schriftarten von egui stehen unter OFL-1.1 bzw. der Ubuntu-Font
 | guillotiere | 0.7.0 | MIT/Apache-2.0 |
 | half | 2.7.1 | MIT OR Apache-2.0 |
 | harfrust | 0.15.0 | MIT |
+| hashbrown | 0.15.5 | MIT OR Apache-2.0 |
 | hashbrown | 0.16.1 | MIT OR Apache-2.0 |
 | hashbrown | 0.17.2 | MIT OR Apache-2.0 |
-| hashbrown | 0.15.5 | MIT OR Apache-2.0 |
 | heck | 0.5.0 | MIT OR Apache-2.0 |
 | hermit-abi | 0.5.3 | MIT OR Apache-2.0 |
 | hex | 0.4.3 | MIT OR Apache-2.0 |
@@ -197,8 +197,8 @@ Die gebündelten Schriftarten von egui stehen unter OFL-1.1 bzw. der Ubuntu-Font
 | itoa | 1.0.19 | MIT OR Apache-2.0 |
 | jni | 0.22.5 | MIT OR Apache-2.0 |
 | jni-macros | 0.22.5 | MIT OR Apache-2.0 |
-| jni-sys | 0.4.1 | MIT OR Apache-2.0 |
 | jni-sys | 0.3.1 | MIT OR Apache-2.0 |
+| jni-sys | 0.4.1 | MIT OR Apache-2.0 |
 | jni-sys-macros | 0.4.1 | MIT OR Apache-2.0 |
 | jobserver | 0.1.36 | MIT OR Apache-2.0 |
 | js-sys | 0.3.107 | MIT OR Apache-2.0 |
@@ -214,8 +214,8 @@ Die gebündelten Schriftarten von egui stehen unter OFL-1.1 bzw. der Ubuntu-Font
 | libm | 0.2.16 | MIT |
 | libredox | 0.1.25 | MIT |
 | linebender_resource_handle | 0.1.1 | Apache-2.0 OR MIT |
-| linux-raw-sys | 0.4.15 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | linux-raw-sys | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| linux-raw-sys | 0.4.15 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | litemap | 0.8.3 | Unicode-3.0 |
 | litrs | 1.1.0 | MIT OR Apache-2.0 |
 | lock_api | 0.4.14 | MIT OR Apache-2.0 |
@@ -223,8 +223,8 @@ Die gebündelten Schriftarten von egui stehen unter OFL-1.1 bzw. der Ubuntu-Font
 | memchr | 2.8.4 | Unlicense OR MIT |
 | memmap2 | 0.9.12 | MIT OR Apache-2.0 |
 | memoffset | 0.9.1 | MIT |
-| miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 |
 | miniz_oxide | 0.8.9 | MIT OR Zlib OR Apache-2.0 |
+| miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 |
 | moxcms | 0.8.2 | BSD-3-Clause OR Apache-2.0 |
 | muda | 0.22.3 | Apache-2.0 OR MIT |
 | naga | 30.0.2 | MIT OR Apache-2.0 |
@@ -232,6 +232,7 @@ Die gebündelten Schriftarten von egui stehen unter OFL-1.1 bzw. der Ubuntu-Font
 | ndk | 0.9.0 | MIT OR Apache-2.0 |
 | ndk-context | 0.1.1 | MIT OR Apache-2.0 |
 | ndk-sys | 0.6.0+11769913 | MIT OR Apache-2.0 |
+| nix | 0.32.0 | MIT |
 | nohash-hasher | 0.2.0 | Apache-2.0 OR MIT |
 | nom | 8.0.0 | MIT |
 | num-traits | 0.2.19 | MIT OR Apache-2.0 |
@@ -240,8 +241,8 @@ Die gebündelten Schriftarten von egui stehen unter OFL-1.1 bzw. der Ubuntu-Font
 | objc-sys | 0.3.5 | MIT |
 | objc2 | 0.5.3 | MIT |
 | objc2 | 0.6.5 | MIT |
-| objc2-app-kit | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | objc2-app-kit | 0.2.2 | MIT |
+| objc2-app-kit | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | objc2-cloud-kit | 0.2.2 | MIT |
 | objc2-contacts | 0.2.2 | MIT |
 | objc2-core-data | 0.2.2 | MIT |
@@ -251,19 +252,19 @@ Die gebündelten Schriftarten von egui stehen unter OFL-1.1 bzw. der Ubuntu-Font
 | objc2-core-location | 0.2.2 | MIT |
 | objc2-core-text | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | objc2-encode | 4.1.0 | MIT |
-| objc2-foundation | 0.3.2 | MIT |
 | objc2-foundation | 0.2.2 | MIT |
+| objc2-foundation | 0.3.2 | MIT |
 | objc2-io-surface | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | objc2-link-presentation | 0.2.2 | MIT |
-| objc2-metal | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | objc2-metal | 0.2.2 | MIT |
-| objc2-quartz-core | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
+| objc2-metal | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | objc2-quartz-core | 0.2.2 | MIT |
+| objc2-quartz-core | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | objc2-symbols | 0.2.2 | MIT |
-| objc2-ui-kit | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | objc2-ui-kit | 0.2.2 | MIT |
-| objc2-uniform-type-identifiers | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
+| objc2-ui-kit | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | objc2-uniform-type-identifiers | 0.2.2 | MIT |
+| objc2-uniform-type-identifiers | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | objc2-user-notifications | 0.2.2 | MIT |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 |
 | option-ext | 0.2.0 | MPL-2.0 |
@@ -319,11 +320,11 @@ Die gebündelten Schriftarten von egui stehen unter OFL-1.1 bzw. der Ubuntu-Font
 | renderdoc-sys | 1.1.0 | MIT OR Apache-2.0 |
 | rfd | 0.18.0 | MIT |
 | roxmltree | 0.21.3 | MIT OR Apache-2.0 |
-| rustc-hash | 2.1.5 | Apache-2.0 OR MIT |
 | rustc-hash | 1.1.0 | Apache-2.0/MIT |
+| rustc-hash | 2.1.5 | Apache-2.0 OR MIT |
 | rustc_version | 0.4.1 | MIT OR Apache-2.0 |
-| rustix | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | rustix | 0.38.44 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| rustix | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | rustversion | 1.0.23 | MIT OR Apache-2.0 |
 | scoped-tls | 1.0.1 | MIT/Apache-2.0 |
 | scopeguard | 1.2.0 | MIT OR Apache-2.0 |
@@ -348,16 +349,16 @@ Die gebündelten Schriftarten von egui stehen unter OFL-1.1 bzw. der Ubuntu-Font
 | slab | 0.4.12 | MIT |
 | slotmap | 1.1.1 | Zlib |
 | smallvec | 1.16.7 | MIT OR Apache-2.0 |
-| smithay-client-toolkit | 0.20.0 | MIT |
 | smithay-client-toolkit | 0.19.2 | MIT |
+| smithay-client-toolkit | 0.20.0 | MIT |
 | smithay-clipboard | 0.7.3 | MIT |
 | smol_str | 0.2.2 | MIT OR Apache-2.0 |
 | spirv | 0.4.0+sdk-1.4.341.0 | Apache-2.0 |
 | stable_deref_trait | 1.2.1 | MIT OR Apache-2.0 |
 | static_assertions | 1.1.0 | MIT OR Apache-2.0 |
 | strict-num | 0.1.1 | MIT |
-| syn | 3.0.10 | MIT OR Apache-2.0 |
 | syn | 2.0.119 | MIT OR Apache-2.0 |
+| syn | 3.0.10 | MIT OR Apache-2.0 |
 | synstructure | 0.14.0 | MIT |
 | sys-locale | 0.3.2 | MIT OR Apache-2.0 |
 | system-deps | 9.0.1 | MIT OR Apache-2.0 |
@@ -385,6 +386,7 @@ Die gebündelten Schriftarten von egui stehen unter OFL-1.1 bzw. der Ubuntu-Font
 | tree_magic_mini | 3.2.2 | MIT |
 | ttf-parser | 0.25.1 | MIT OR Apache-2.0 |
 | type-map | 0.5.1 | MIT/Apache-2.0 |
+| typed-path | 0.13.0 | MIT OR Apache-2.0 |
 | typenum | 1.20.1 | MIT OR Apache-2.0 |
 | uds_windows | 1.2.1 | MIT |
 | unicode-general-category | 1.1.0 | Apache-2.0 |
@@ -431,32 +433,32 @@ Die gebündelten Schriftarten von egui stehen unter OFL-1.1 bzw. der Ubuntu-Font
 | wgpu-naga-bridge | 30.0.2 | MIT OR Apache-2.0 |
 | wgpu-types | 30.0.2 | MIT OR Apache-2.0 |
 | winapi-util | 0.1.11 | Unlicense OR MIT |
-| windows | 0.62.2 | MIT OR Apache-2.0 |
 | windows | 0.101.0 | MIT OR Apache-2.0 |
+| windows | 0.62.2 | MIT OR Apache-2.0 |
 | windows-collections | 0.101.0 | MIT OR Apache-2.0 |
 | windows-collections | 0.3.2 | MIT OR Apache-2.0 |
 | windows-core | 0.101.0 | MIT OR Apache-2.0 |
 | windows-core | 0.62.2 | MIT OR Apache-2.0 |
-| windows-future | 0.3.2 | MIT OR Apache-2.0 |
 | windows-future | 0.101.0 | MIT OR Apache-2.0 |
-| windows-implement | 0.60.2 | MIT OR Apache-2.0 |
+| windows-future | 0.3.2 | MIT OR Apache-2.0 |
 | windows-implement | 0.101.0 | MIT OR Apache-2.0 |
-| windows-interface | 0.59.3 | MIT OR Apache-2.0 |
+| windows-implement | 0.60.2 | MIT OR Apache-2.0 |
 | windows-interface | 0.101.0 | MIT OR Apache-2.0 |
-| windows-link | 0.101.0 | MIT OR Apache-2.0 |
+| windows-interface | 0.59.3 | MIT OR Apache-2.0 |
 | windows-link | 0.100.0 | MIT OR Apache-2.0 |
+| windows-link | 0.101.0 | MIT OR Apache-2.0 |
 | windows-link | 0.2.1 | MIT OR Apache-2.0 |
 | windows-numerics | 0.101.0 | MIT OR Apache-2.0 |
 | windows-numerics | 0.3.1 | MIT OR Apache-2.0 |
 | windows-reference | 0.101.0 | MIT OR Apache-2.0 |
-| windows-result | 0.4.1 | MIT OR Apache-2.0 |
 | windows-result | 0.101.0 | MIT OR Apache-2.0 |
+| windows-result | 0.4.1 | MIT OR Apache-2.0 |
 | windows-strings | 0.101.0 | MIT OR Apache-2.0 |
 | windows-strings | 0.5.1 | MIT OR Apache-2.0 |
+| windows-sys | 0.101.0 | MIT OR Apache-2.0 |
+| windows-sys | 0.52.0 | MIT OR Apache-2.0 |
 | windows-sys | 0.59.0 | MIT OR Apache-2.0 |
 | windows-sys | 0.61.2 | MIT OR Apache-2.0 |
-| windows-sys | 0.52.0 | MIT OR Apache-2.0 |
-| windows-sys | 0.101.0 | MIT OR Apache-2.0 |
 | windows-targets | 0.52.6 | MIT OR Apache-2.0 |
 | windows-threading | 0.101.0 | MIT OR Apache-2.0 |
 | windows-threading | 0.2.1 | MIT OR Apache-2.0 |
@@ -496,10 +498,12 @@ Die gebündelten Schriftarten von egui stehen unter OFL-1.1 bzw. der Ubuntu-Font
 | zerocopy-derive | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT |
 | zerofrom | 0.1.8 | Unicode-3.0 |
 | zerofrom-derive | 0.1.8 | Unicode-3.0 |
+| zeroize | 1.9.2 | Apache-2.0 OR MIT |
+| zeroize_derive | 1.5.0 | Apache-2.0 OR MIT |
 | zerotrie | 0.2.5 | Unicode-3.0 |
 | zerovec | 0.11.9 | Unicode-3.0 |
 | zerovec-derive | 0.11.7 | Unicode-3.0 |
-| zip | 2.6.1 | MIT |
+| zip | 9.10.1 | MIT |
 | zlib-rs | 0.6.10 | Zlib |
 | zmij | 1.0.23 | MIT |
 | zopfli | 0.8.4 | Apache-2.0 |

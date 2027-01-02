@@ -30,5 +30,5 @@ installierte Kopien, aber nur, wenn das Repository öffentlich ist (Abruf ohne A
 
 ## Firmenvorgaben
 
-Sperrt eine Organisation das Wallpaper maschinenweit (HKLM) oder per echter Richtlinie, wird das nur erkannt und erklärt, nie umgangen.
-Eine Sperre allein im eigenen Konto (HKCU, oft von DisplayFusion) darf WandWerk auf ausdrücklichen Wunsch aufheben (`override_lock`) und dann klassisch (ein Gesamtbild) setzen.
+Sperrt eine Organisation das Wallpaper maschinenweit (HKLM) oder gibt sie ein Bild vor, wird das nur erkannt und erklärt, nie umgangen.
+Eine Sperre allein im eigenen Konto (HKCU) kann von einem Programm oder von einer Gruppenrichtlinie stammen, das ist nicht unterscheidbar (Texte müssen das sagen). WandWerk darf sie auf ausdrücklichen Wunsch aufheben (`override_lock`) und dann klassisch (ein Gesamtbild) setzen.

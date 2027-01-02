@@ -64,7 +64,7 @@ geänderten Bilddateien. Ist ein Netzlaufwerk nicht erreichbar, bleibt das bishe
 **Wallpaper schützen** (☰, ab Werk an): Ändert ein anderes Programm oder jemand in den Windows-Einstellungen das Bild, setzt
 WandWerk es innerhalb von etwa 10 Sekunden zurück. Nach drei Malen in zwei Minuten pausiert der Schutz für diesen Monitor, bis
 „Anwenden“ gedrückt oder ein anderes Bild gesetzt wird. Monitore ohne Bild in WandWerk bleiben unberührt. Eine Vorgabe per
-Gruppenrichtlinie lässt sich damit nicht umgehen.
+Gruppenrichtlinie umgeht dieser Schutz allein nicht (siehe „Wenn das Wallpaper sich nicht ändert“).
 
 Dafür muss WandWerk laufen – am besten „Mit Windows starten“.
 
@@ -77,13 +77,14 @@ dem Schalter an, den Explorer neu zu starten.
 
 ## Wenn das Wallpaper sich nicht ändert
 
-Gibt eine Firmen-Richtlinie das Wallpaper vor (Gruppenrichtlinie oder Intune), kann WandWerk es nicht ändern, auch nicht mit
+Gibt eine Firmen-Richtlinie ein bestimmtes Wallpaper vor (Gruppenrichtlinie oder Intune) oder sperrt sie es für den ganzen PC, ändert WandWerk es nicht, auch nicht mit
 Administratorrechten; das kann nur die IT freigeben. WandWerk zeigt dann einen Hinweis über den Monitoren. Ebenso, wenn ein anderes Programm (z. B. DisplayFusion, UltraMon, Wallpaper
 Engine) das Wallpaper selbst verwaltet: Dessen Wallpaper-Funktion muss ausgeschaltet werden, es kann immer nur eines gelten.
 Läuft WandWerk unter einem anderen Konto als dem am Desktop angemeldeten (z. B. über ein Admin-Konto gestartet), ändert es nichts.
-Steht die Sperre nur im eigenen Konto (HKCU, z. B. von DisplayFusion gesetzt), kann WandWerk sie auf Wunsch aufheben
-(Einstellungen → „Hintergrundsperre im eigenen Konto übergehen“) und setzt das Bild über den klassischen Weg: ein Gesamtbild
-über alle Monitore. Eine maschinenweite Vorgabe (HKLM) oder eine echte Richtlinie bleibt unberührt.
+Steht die Sperre nur im eigenen Konto (HKCU), kann WandWerk sie auf Wunsch aufheben (Einstellungen → „Hintergrundsperre im
+eigenen Konto übergehen“) und setzt dann ein Gesamtbild über alle Monitore. Solche Sperren stammen von einem anderen Programm
+oder von der Gruppenrichtlinie „Ändern des Desktophintergrunds verhindern“; WandWerk kann das nicht unterscheiden. **Auf einem
+Firmen-PC bitte vorher mit der IT klären.** Sperren für den ganzen PC (HKLM) und vorgegebene Bilder bleiben unberührt.
 Zum Ausprobieren gibt es im Menü „Als Administrator neu starten“; nötig sind diese Rechte normalerweise nicht. In allen
 anderen Fällen hilft ☰ → Diagnose: ein kopierbarer Bericht mit den Antworten und Fehlercodes von Windows.
 
@@ -121,7 +122,8 @@ Neue Version veröffentlichen: `version` in `Cargo.toml` erhöhen, dann Tag `v<V
 ## Lizenz
 
 WandWerk steht unter der [MIT-Lizenz](LICENSE). Die verwendeten Open-Source-Pakete und ihre Lizenzen sind in
-[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) aufgeführt; alle sind permissiv (vor allem MIT und Apache-2.0).
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) aufgeführt: überwiegend MIT und Apache-2.0, `option-ext` unter MPL-2.0.
+Die vollständigen Lizenztexte liegen Setup und ZIP als `LIZENZEN.txt` bei.
 Hintergrundbilder, die du selbst einlegst, unterliegen ihren eigenen Rechten – dafür bist du verantwortlich.
 
 WandWerk ist ein eigenständiges Programm und **nicht mit Microsoft verbunden oder von Microsoft unterstützt**.

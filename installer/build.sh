@@ -11,7 +11,8 @@ if [ -z "${FERTIGE_EXE:-}" ]; then
 fi
 rm -rf dist && mkdir -p dist
 cp "$FERTIGE_EXE" dist/WandWerk.exe
-makensis -V2 -DVERSION="$V" -DEXE="$PWD/dist/WandWerk.exe" -DOUT="$PWD/dist/WandWerk-Setup-$V.exe" installer/wandwerk.nsi
+python3 installer/lizenzen.py dist/LIZENZEN.txt
+makensis -V2 -DVERSION="$V" -DEXE="$PWD/dist/WandWerk.exe" -DLIZENZEN="$PWD/dist/LIZENZEN.txt" -DOUT="$PWD/dist/WandWerk-Setup-$V.exe" installer/wandwerk.nsi
 SUM=$(sha256sum "dist/WandWerk-Setup-$V.exe" | cut -d' ' -f1)
 python3 -c 'import json,os,sys,re
 raw = os.environ.get("NOTES", "")
@@ -20,5 +21,5 @@ lines = [l for l in raw.splitlines() if not re.match(r"(?i)\s*(co-authored-by|cl
 notes = "\n".join(lines).strip()
 print(json.dumps({"version": sys.argv[1], "url": "WandWerk-Setup-%s.exe" % sys.argv[1], "sha256": sys.argv[2], "notes": notes}))' "$V" "$SUM" > dist/latest.json
 (cd dist && python3 -c 'import sys,zipfile
-with zipfile.ZipFile(sys.argv[1],"w",zipfile.ZIP_DEFLATED) as z: [z.write(f) for f in sys.argv[2:]]' "WandWerk-$V.zip" "WandWerk-Setup-$V.exe" WandWerk.exe)
+with zipfile.ZipFile(sys.argv[1],"w",zipfile.ZIP_DEFLATED) as z: [z.write(f) for f in sys.argv[2:]]' "WandWerk-$V.zip" "WandWerk-Setup-$V.exe" WandWerk.exe LIZENZEN.txt)
 ls -l dist

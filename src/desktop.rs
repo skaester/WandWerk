@@ -300,10 +300,10 @@ mod win {
         Some(wide(&b))
     }
 
-    /// Ein Bild über den ganzen Desktop setzen (klassisch, Modus „Strecken über alle Monitore“).
-    /// Derselbe Weg wie DisplayFusion: Sperre lösen, Registry schreiben, setzen, Windows zum Neuladen anstoßen.
+    /// Ein Bild über den ganzen Desktop setzen (klassisch, Modus „Strecken über alle Monitore“):
+    /// Sperre lösen, Registry schreiben, setzen, Windows zum Neuladen anstoßen.
     pub fn set_spanned(file: &Path) -> Result<(), String> {
-        // Eine Sperre im eigenen Konto (z. B. von DisplayFusion) würde das Setzen sonst blockieren
+        // Eine Sperre im eigenen Konto (von der IT oder einem anderen Programm) würde das Setzen sonst blockieren
         let _ = clear_user_wallpaper_lock();
         let (k, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(r"Control Panel\Desktop").map_err(|e| e.to_string())?;
         let p = file.to_string_lossy().to_string();
@@ -321,15 +321,12 @@ mod win {
         r.map_err(|e| explain(&e))
     }
 
-    // Bewusste Sicherheits-/Compliance-Grenze – bitte NICHT aufweichen (gilt modellunabhängig):
-    // WandWerk hebt ausschließlich eine Sperre im EIGENEN Benutzerkonto (HKCU) auf, und nur wenn der
-    // Benutzer das ausdrücklich eingeschaltet hat (Einstellung override_lock). Solche HKCU-Sperren
-    // stammen meist von einem anderen Wallpaper-Programm (z. B. DisplayFusion) und sind die eigene
-    // Konfiguration des Benutzers auf seinem eigenen Rechner – das ist ein legitimer Eingriff.
-    // Eine maschinenweite Sperre (HKLM) oder eine echte, vorgegebene Richtlinie (Policies\System
-    // „Wallpaper“, PersonalizationCSP) wird NUR erkannt und erklärt, NIE umgangen – dafür sorgen die
-    // !locked(HKLM)- und !prescribed(...)-Prüfungen unten. Diese Funktion also nicht auf HKLM oder
-    // echte Richtlinien ausdehnen; eine Firmensperre bleibt eine Firmensperre.
+    // Grenze: Aufgehoben wird nur der Wert im eigenen Konto (HKCU) und nur, wenn der Benutzer es ausdrücklich
+    // einschaltet (override_lock). Achtung: Auch die Gruppenrichtlinie „Ändern des Desktophintergrunds verhindern“
+    // schreibt genau diesen Wert. Ob er von der IT oder einem Programm stammt, ist hier nicht zu erkennen;
+    // die Oberfläche sagt das dazu, die Freigabe muss der Benutzer klären.
+    // Sperren für den ganzen PC (HKLM) und vorgegebene Bilder (Policies\System „Wallpaper“, PersonalizationCSP)
+    // werden nur erkannt und erklärt, nicht übergangen.
     /// Ist die einzige Sperre der im eigenen Konto (HKCU) gesetzte Wert, den der Benutzer selbst wieder entfernen darf?
     pub fn removable_lock() -> bool {
         const BASE: &str = r"Software\Microsoft\Windows\CurrentVersion";

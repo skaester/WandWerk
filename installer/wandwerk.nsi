@@ -1,7 +1,7 @@
 ; WandWerk – Windows-Installer (NSIS 3, Unicode)
 ;
 ; Bauen: installer/build.sh  (oder von Hand:)
-;   makensis -DVERSION=1.0.0 -DEXE=<Pfad>/WandWerk.exe -DOUT=<Ziel>/WandWerk-Setup-1.0.0.exe installer/wandwerk.nsi
+;   makensis -DVERSION=1.0.0 -DEXE=<Pfad>/WandWerk.exe -DLIZENZEN=<Pfad>/LIZENZEN.txt -DOUT=<Ziel>/WandWerk-Setup-1.0.0.exe installer/wandwerk.nsi
 ;
 ; Installiert pro Benutzer (ohne Administratorrechte) nach %LOCALAPPDATA%\Programs\WandWerk.
 ; Fehlen die Microsoft PowerToys, werden sie auf Wunsch (vorausgewählt) mitinstalliert – geladen wird
@@ -138,6 +138,7 @@ Section "!$(TxtProgram)" SecProgram
   Call WaitForClose
   SetOutPath "$INSTDIR"
   File "/oname=WandWerk.exe" "${EXE}"
+  File "/oname=LIZENZEN.txt" "${LIZENZEN}"
   WriteUninstaller "$INSTDIR\Deinstallieren.exe"
 
   WriteRegStr   HKCU "${UNINST}" "DisplayName"     "${APP}"
@@ -274,6 +275,7 @@ Section "un.$(TxtProgramUn)" UnSecProgram
   SectionIn RO
   Call un.WaitForClose
   Delete "$INSTDIR\WandWerk.exe"
+  Delete "$INSTDIR\LIZENZEN.txt"
   Delete "$INSTDIR\Deinstallieren.exe"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\WandWerk.lnk"
